@@ -45,6 +45,7 @@ public:
     /// Ingests an updated LOD0 section (e.g., from Minecraft chunk capture or procedural feed).
     /// Marks the section, its 4 cardinal neighbors, and ancestor LOD 1..4 sections dirty.
     void submitSourceSection(std::shared_ptr<LodSectionData> section);
+    bool hasRealSection(const SectionPos& pos) const { return mCache.contains(pos); }
 
     /// Updates active LOD ring set around cameraPos, schedules background builds sorted by
     /// distance priority, and adjusts qualityScale if dynamicQualityScaling is enabled.

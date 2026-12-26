@@ -35,6 +35,13 @@ private:
     void onWorldRender(const struct WorldRenderContext& ctx);
     void onPlayerPosUpdate(const Vec3d& pos);
     void onCapturedSection(std::shared_ptr<LodSectionData> section);
+    void updateSaveScan(const Vec3d& cameraPos, double nowMs);
+    void stopSaveScan();
+    std::thread mSaveThread;
+    std::atomic<bool> mSaveRunning{false};
+    std::atomic<bool> mSaveCancel{false};
+    double mLastSaveScanMs{-1.0e12};
+    Vec3d mLastSaveScanPos{};
     void onStructureFound(const StructureObservation& obs);
     void onDungeonFound(const DungeonObservation& obs);
     void onDimensionChanged(int dimId);

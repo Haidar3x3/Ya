@@ -1,3 +1,4 @@
+#include "bedrock_lod/save_reader.hpp"
 #include "bedrock_lod/mod.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/platform_android.hpp"
@@ -279,6 +280,7 @@ bool BedrockLodMod::enable() {
 bool BedrockLodMod::disable() {
     mEnabled = false;
     stopSeedCrackAsync();
+    stopSaveScan();
     unregisterModMenu();
     BedrockHooks::instance().uninstall();
     if (mManager) mManager->stop();
@@ -567,6 +569,42 @@ void BedrockLodMod::onCapturedSection(std::shared_ptr<LodSectionData> section) {
     mManager->submitSourceSection(std::move(section));
 }
 
+// Fills explored terrain from the world's save files on a background thread.
+void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
+    if (mSaveRunning.load() || mCurrentDimensionId != 0 || nowMs - mLastSaveScanMs < 30000.0) return;
+    const double dx = cameraPos.x - mLastSaveScanPos.x, dz = cameraPos.z - mLastSaveScanPos.z;
+    if (mLastSaveScanMs > 0.0 && dx * dx + dz * dz < 96.0 * 96.0) return;
+    stopSaveScan();
+    mLastSaveScanMs = nowMs;
+    mLastSaveScanPos = cameraPos;
+    mSaveCancel.store(false);
+    mSaveRunning.store(true);
+    const int cx = static_cast<int>(std::floor(cameraPos.x / 16.0));
+    const int cz = static_cast<int>(std::floor(cameraPos.z / 16.0));
+    const int radius = mConfig.lodRenderDistanceBlocks / 16 + 1;
+    mSaveThread = std::thread([this, cx, cz, radius]() {
+        const auto info = detectLatestWorldLevelDat(candidateMinecraftWorldsDirs(mConfigDir, mDataDir));
+        if (info.valid) {
+            std::filesystem::path world(info.path);
+            if (world.filename() == "level.dat") world = world.parent_path();
+            const size_t n = readSavedChunks((world / "db").string(), cx, cz, radius,
+                [this](std::shared_ptr<LodSectionData> section) {
+                    if (mManager->hasRealSection(section->pos)) return;  // live capture wins
+                    mManager->submitSourceSection(std::move(section));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }, mSaveCancel);
+            BedrockHooks::instance().appendDiagLog("[save] loaded " + std::to_string(n) + " explored chunks from the world");
+        }
+        mSaveRunning.store(false);
+    });
+}
+
+void BedrockLodMod::stopSaveScan() {
+    mSaveCancel.store(true);
+    if (mSaveThread.joinable()) mSaveThread.join();
+    mSaveRunning.store(false);
+}
+
 void BedrockLodMod::onStructureFound(const StructureObservation& obs) {
     bool added = false;
     std::string summary;
@@ -699,6 +737,8 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
                 " (" + (info.levelName.empty() ? "unnamed" : info.levelName) + ")");
         }
     }
+
+    updateSaveScan(ctx.view.cameraPos, now);
 
     // Legacy optional smoke-test ring only if explicitly enabled and distant worldgen disabled.
     if (mConfig.enableDemoTerrainFeed && !mConfig.enableDistantWorldGen && !mDemoSeeded) {
