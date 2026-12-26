@@ -56,12 +56,11 @@ if(ANDROID)
             FetchContent_Declare(
                 preloader_android
                 GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
-                GIT_TAG main
+                GIT_TAG 0.2.2
                 GIT_SHALLOW TRUE
             )
             FetchContent_MakeAvailable(preloader_android)
             set(LEVI_PRELOADER_SOURCE_DIR "${preloader_android_SOURCE_DIR}")
-            add_subdirectory("${preloader_android_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_preloader_android")
         endif()
         set(LEVI_PRELOADER_INCLUDE_DIR "${LEVI_PRELOADER_SOURCE_DIR}/include")
     endif()
