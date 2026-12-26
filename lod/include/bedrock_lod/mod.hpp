@@ -1,0 +1,71 @@
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include "bedrock_lod/config.hpp"
+#include "bedrock_lod/lod_manager.hpp"
+#include "bedrock_lod/lod_renderer.hpp"
+#include "bedrock_lod/seed_scanner.hpp"
+
+#if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
+#include <pl/Mod.hpp>
+#endif
+
+namespace bedrock_lod {
+
+class BedrockLodMod {
+public:
+    static BedrockLodMod& instance();
+
+    BedrockLodMod();
+
+    bool load();
+    bool enable();
+    bool disable();
+    bool unload();
+
+    LodManager* manager() noexcept { return mManager.get(); }
+    LodRenderer* renderer() noexcept { return mRenderer.get(); }
+    const LodConfig& config() const noexcept { return mConfig; }
+
+private:
+    void onRenderFrame(int width, int height);
+    void onWorldRender(const struct WorldRenderContext& ctx);
+    void onPlayerPosUpdate(const Vec3d& pos);
+    void onCapturedSection(std::shared_ptr<LodSectionData> section);
+    void onStructureFound(const StructureObservation& obs);
+    void onDungeonFound(const DungeonObservation& obs);
+    void onDimensionChanged(int dimId);
+    void startSeedCrackAsync(bool forceRun);
+    void stopSeedCrackAsync();
+    void registerModMenu();
+    void unregisterModMenu();
+    void applyConfigChange(bool rescaleRings = false);
+    void refreshWorldSeed(bool forceLog);
+
+    LodConfig                     mConfig{};
+    LoadedChunkGrid               mLoadedGrid{};
+    std::unique_ptr<LodManager>   mManager;
+    std::unique_ptr<LodRenderer>  mRenderer;
+    SeedScanner                   mSeedScanner;
+    std::mutex                    mSeedScanMutex;
+    std::atomic<bool>             mSeedCrackCancel{false};
+    std::atomic<bool>             mSeedCrackRunning{false};
+    std::thread                   mSeedCrackThread;
+    std::string                   mConfigDir;
+    std::string                   mDataDir;
+    double                        mLastFrameTimestampMs{0.0};
+    double                        mLastWorldUpdateMs{0.0};
+    double                        mLastDiagDumpMs{0.0};
+    double                        mLastSeedCheckMs{0.0};
+    Vec3d                         mLastPlayerPos{};
+    int                           mCurrentDimensionId{0};
+    bool                          mHasPlayerPos{false};
+    bool                          mDemoSeeded{false};
+    bool                          mModMenuRegistered{false};
+    bool                          mEnabled{false};
+};
+
+} // namespace bedrock_lod
