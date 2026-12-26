@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.0.4 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.0.5 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ add_library(cubiomes_core STATIC
     third_party/cubiomes/biomes.c
     third_party/cubiomes/layers.c
     third_party/cubiomes/biomenoise.c
+    third_party/cubiomes/xrms.c
 )
 set_target_properties(cubiomes_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(cubiomes_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cubiomes")

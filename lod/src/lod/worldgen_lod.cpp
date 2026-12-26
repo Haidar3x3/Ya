@@ -204,6 +204,7 @@ void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
             break;
         case birch_forest:
         case birch_forest_hills:
+        case dappled_forest:
         case tall_birch_forest:
         case tall_birch_hills:
             outRgb = {120, 162, 74};
@@ -378,7 +379,7 @@ struct ClimateSnapshot {
         , generatorType(genType)
         , seedHash(static_cast<uint32_t>(static_cast<uint64_t>(seedIn) ^ (static_cast<uint64_t>(seedIn) >> 32)))
     {
-        initBiomeNoise(&bn, MC_1_21_WD);
+        initBiomeNoise(&bn, MC_26_4);
         setBiomeSeed(&bn, static_cast<uint64_t>(seedIn), 0);
     }
 
@@ -736,7 +737,7 @@ inline void evalColumnFromClimate(
         static_cast<int64_t>(surfaceDepth * 10000.0f),
         static_cast<int64_t>(w * 10000.0f)
     };
-    outBiomeId = climateToBiome(MC_1_21_WD, reinterpret_cast<const uint64_t*>(npSurface), nullptr);
+    outBiomeId = climateToBiome(MC_26_4, reinterpret_cast<const uint64_t*>(npSurface), nullptr);
     // Keep carved rivers cleanly underwater so distant channels match natural Bedrock rivers.
     if ((outBiomeId == river || outBiomeId == frozen_river) && surfaceY >= 61 && surfaceY <= 65) {
         surfaceY = 58;
@@ -848,6 +849,7 @@ inline TreeCrownSample sampleTreeCrown(
             break;
         case birch_forest:
         case birch_forest_hills:
+        case dappled_forest:
         case tall_birch_forest:
         case tall_birch_hills:
             densityPct = 48; maxH = 5; radius = 2.4f; shape = 0;

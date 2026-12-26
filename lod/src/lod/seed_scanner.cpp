@@ -143,7 +143,7 @@ bool SeedScanner::matchesStructure(uint64_t seed48, const StructureObservation& 
 bool SeedScanner::matchesBiomes(int64_t worldSeed, const std::vector<BiomeObservation>& biomes) noexcept {
     if (biomes.empty()) return true;
     BiomeNoise bn;
-    initBiomeNoise(&bn, MC_1_21_WD);
+    initBiomeNoise(&bn, MC_26_4);
     setBiomeSeed(&bn, static_cast<uint64_t>(worldSeed), 0);
 
     for (const auto& b : biomes) {
@@ -156,7 +156,7 @@ bool SeedScanner::matchesBiomes(int64_t worldSeed, const std::vector<BiomeObserv
         sampleBiomeNoise(&bn, npSigned, bx, by, bz, nullptr, SAMPLE_NO_DEPTH);
         uint64_t np[6];
         for (int k = 0; k < 6; ++k) np[k] = static_cast<uint64_t>(npSigned[k]);
-        const int got = climateToBiome(MC_1_21_WD, np, nullptr);
+        const int got = climateToBiome(MC_26_4, np, nullptr);
         if (got != b.cubiomesBiomeId) {
             return false;
         }
@@ -240,7 +240,7 @@ std::vector<int64_t> SeedScanner::filterUpper16BitsWithBiomes(
 
     const uint64_t base48 = structureSeed48 & kJavaLcgMask;
     BiomeNoise bn;
-    initBiomeNoise(&bn, MC_1_21_WD);
+    initBiomeNoise(&bn, MC_26_4);
 
     for (uint64_t hi = 0; hi < 65536ULL; ++hi) {
         if (cancelFlag && (hi & 0xFFULL) == 0 && cancelFlag->load(std::memory_order_relaxed)) {
@@ -258,7 +258,7 @@ std::vector<int64_t> SeedScanner::filterUpper16BitsWithBiomes(
             sampleBiomeNoise(&bn, npSigned, bx, by, bz, nullptr, SAMPLE_NO_DEPTH);
             uint64_t np[6];
             for (int k = 0; k < 6; ++k) np[k] = static_cast<uint64_t>(npSigned[k]);
-            if (climateToBiome(MC_1_21_WD, np, nullptr) != b.cubiomesBiomeId) {
+            if (climateToBiome(MC_26_4, np, nullptr) != b.cubiomesBiomeId) {
                 ok = false;
                 break;
             }
