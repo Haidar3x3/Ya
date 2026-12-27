@@ -1327,7 +1327,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.2.2 diagnostics (target: MC 1.26.71 / 26.71 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.2.3 diagnostics (target: MC 1.26.71 / 26.71 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
@@ -1523,7 +1523,20 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
     mStatus.tessellatorReady = gTessFns.isComplete();
 
     if (mStatus.tessellatorReady) {
-        const uintptr_t rlAddr = resolveSig("LevelRenderer::render", profile.renderLevelSignature);
+        uintptr_t rlAddr = resolveSig("LevelRenderer::render", profile.renderLevelSignature);
+        // Another mod's inline hook (BedrockTools uses this same function) overwrites the first
+        // instructions, so the full pattern no longer matches. Retry without the first 16 bytes.
+        if (!rlAddr) {
+            size_t cut = 0;
+            for (int token = 0; token < 16 && cut != std::string::npos; ++token) {
+                cut = profile.renderLevelSignature.find(' ', cut);
+                if (cut != std::string::npos) ++cut;
+            }
+            if (cut != std::string::npos) {
+                rlAddr = resolveSig("LevelRenderer::render (already hooked by another mod)",
+                                    profile.renderLevelSignature.substr(cut), -16);
+            }
+        }
         if (rlAddr) {
             pl::memory::FuncPtr orig = nullptr;
             if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(rlAddr),

@@ -275,7 +275,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.2.2 (MC 1.26.71) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.2.3 (MC 1.26.71) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -516,7 +516,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.2.2 (MC 1.26.71) seamless stitching, luminous water pass, watertight zero-grain LOD, smooth mobile frame pacing.")
+        .description("v2.2.3 (MC 1.26.71) seamless stitching, luminous water pass, watertight zero-grain LOD, smooth mobile frame pacing.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
