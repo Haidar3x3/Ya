@@ -79,6 +79,8 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
         return n;
     };
 
+    b.node(makeNode("hideRadiusChunks", "general", "Hide LOD Within (chunks)", "Lower it if you see a ring of holes.",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.hideRadiusChunks), "2", "28", "1"));
     b.node(makeNode("applyRecommendedPreset", "general", "Apply Recommended Preset", "Sets balanced v2.7.0 defaults (512m, 28k quads, verify solid + fill blank).",
                     ConfigControlTypeV2::Button, "true"));
     b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks (up to 4096).",
@@ -297,7 +299,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.2 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.3 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -454,7 +456,9 @@ void BedrockLodMod::registerModMenu() {
         } else if (key != "clearLodCache") {
             rememberUserSetting(key, value);
         }
-        if (key == "lodRenderDistanceBlocks") {
+        if (key == "hideRadiusChunks") {
+            mConfig.hideRadiusChunks = std::clamp(std::atoi(std::string(value).c_str()), 2, 28);
+        } else if (key == "lodRenderDistanceBlocks") {
             mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 4096);
             rescaleRings = true;
         } else if (key == "maxQuadsPerFrame") {
@@ -570,10 +574,12 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.2 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.3 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
-        .config("applyRecommendedPreset", "Apply Recommended Preset", ConfigType::Button, "")
+        .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
+        .config("hideRadiusChunks", "Hide LOD Within (chunks)", ConfigType::SliderInt,
+                std::to_string(mConfig.hideRadiusChunks), "2", "28")
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
                 std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
         .config("maxQuadsPerFrame", "Max Quads / Frame", ConfigType::SliderInt,
@@ -641,7 +647,9 @@ void BedrockLodMod::registerModMenu() {
         ok = fb.description("Distant Overworld LOD settings")
                .defaultEnabled(mConfig.enabled)
                .hideInHudEditor(true)
-               .config("applyRecommendedPreset", "Apply Recommended Preset", ConfigType::Button, "")
+               .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
+               .config("hideRadiusChunks", "Hide LOD Within (chunks)", ConfigType::SliderInt,
+                       std::to_string(mConfig.hideRadiusChunks), "2", "28")
                .config("lodRenderDistanceBlocks", "Max LOD Distance", ConfigType::SliderInt,
                        std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
                .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,

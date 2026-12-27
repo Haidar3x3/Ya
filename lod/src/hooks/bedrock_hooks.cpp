@@ -536,6 +536,7 @@ std::atomic<int>      gEmptyChunkRetryTicks{40};
 std::atomic<bool>     gStructureScanEnabled{true};
 std::atomic<int>      gCaptureBudgetPerTick{6};
 std::atomic<int>      gLodMaxDistBlocks{640};
+std::atomic<int>      gHideRadiusChunks{5};
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
 std::atomic<float>    gLastVanillaFogEnd{128.0f};
@@ -1275,7 +1276,9 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
     // draw it, and stops at the render distance. Hiding LOD there leaves an empty ring.
     {
         const float fogEnd = gLastVanillaFogEnd.load(std::memory_order_relaxed);
-        const int drawnR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 2 : LoadedChunkGrid::kRadius;
+        const int fogR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 2 : LoadedChunkGrid::kRadius;
+        // What the game really draws can be much smaller than what it has loaded.
+        const int drawnR = std::min(fogR, gHideRadiusChunks.load(std::memory_order_relaxed));
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
@@ -1600,6 +1603,7 @@ void BedrockHooks::applyLiveConfig(const LodConfig& config) noexcept {
     gStrictChunkSolidCheck.store(config.strictChunkSolidCheck, std::memory_order_relaxed);
     gEmptyChunkRetryTicks.store(std::clamp(config.emptyChunkRetryTicks, 10, 600), std::memory_order_relaxed);
     gStructureScanEnabled.store(config.enableStructureScan, std::memory_order_relaxed);
+    gHideRadiusChunks.store(config.hideRadiusChunks, std::memory_order_relaxed);
     gCaptureBudgetPerTick.store(std::clamp(config.chunkCaptureBudgetPerTick, 1, 16), std::memory_order_relaxed);
     gLodMaxDistBlocks.store(std::clamp(config.lodRenderDistanceBlocks, 128, 4096), std::memory_order_relaxed);
 #else
@@ -1723,7 +1727,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.2 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.3 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
@@ -1739,6 +1743,7 @@ bool BedrockHooks::install(
     gStrictChunkSolidCheck.store(config.strictChunkSolidCheck, std::memory_order_relaxed);
     gEmptyChunkRetryTicks.store(std::clamp(config.emptyChunkRetryTicks, 10, 600), std::memory_order_relaxed);
     gStructureScanEnabled.store(config.enableStructureScan, std::memory_order_relaxed);
+    gHideRadiusChunks.store(config.hideRadiusChunks, std::memory_order_relaxed);
     gCaptureBudgetPerTick.store(config.chunkCaptureBudgetPerTick, std::memory_order_relaxed);
     gLodMaxDistBlocks.store(config.lodRenderDistanceBlocks, std::memory_order_relaxed);
 #endif

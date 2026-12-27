@@ -99,6 +99,7 @@ void LodConfig::applyRecommendedPreset() noexcept {
     enableMicroTexture          = true;
     colorVibrance               = 1.12f;
     fadeStartRatio              = 0.90f;
+    hideRadiusChunks            = 5;
     fadeEndRatio                = 1.02f;
     lodDepthBias                = 0.06f;
     waterLevelInset             = 0.125f;
@@ -144,6 +145,7 @@ bool LodConfig::loadFromFile(const std::string& path) {
     parseBool(json, "enableCaveCulling", enableCaveCulling);
     parseInt(json, "caveCullingHeight", caveCullingHeight, -64, 256);
     parseBool(json, "enableWaterPass", enableWaterPass);
+    parseInt(json, "hideRadiusChunks", hideRadiusChunks, 2, 28);
     parseBool(json, "enableFogHandover", enableFogHandover);
     parseBool(json, "enableDitherTransition", enableDitherTransition);
     parseBool(json, "enableMicroTexture", enableMicroTexture);
@@ -208,6 +210,7 @@ bool LodConfig::saveToFile(const std::string& path) const {
         << "  \"enableCaveCulling\": " << (enableCaveCulling ? "true" : "false") << ",\n"
         << "  \"caveCullingHeight\": " << caveCullingHeight << ",\n"
         << "  \"enableWaterPass\": " << (enableWaterPass ? "true" : "false") << ",\n"
+        << "  \"hideRadiusChunks\": " << hideRadiusChunks << ",\n"
         << "  \"enableFogHandover\": " << (enableFogHandover ? "true" : "false") << ",\n"
         << "  \"enableDitherTransition\": " << (enableDitherTransition ? "true" : "false") << ",\n"
         << "  \"enableMicroTexture\": " << (enableMicroTexture ? "true" : "false") << ",\n"

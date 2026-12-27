@@ -348,16 +348,22 @@ void buildLayer(
         const int yTop = cell.maxY;
         int yBot = nY;
         bool isSkirt = false;
+        bool seamOverlap = false;  // coloured like a skirt, so no grey seam lines
         if (isBorder && !hasN && opts.enableSkirts && !isWater) {
             yBot = std::max(kMinWorldY, yTop - cappedSkirtDrop);
             isSkirt = true;
         } else if (!hasN) {
             yBot = std::max(static_cast<int>(cell.minY), minCaveY);
+        } else if (isBorder && opts.enableSkirts && !isWater) {
+            // The neighbour section on screen may not match the data we meshed against
+            // (still loading, or another detail level), so always overlap the seam.
+            yBot = std::max(kMinWorldY, std::min(yBot, yTop - 4));
+            seamOverlap = yBot != nY;
         }
         if (yTop <= yBot || (!hasN && !isSkirt && isWater)) return s;
 
         uint8_t sr = 0, sg = 0, sb = 0;
-        computeSideColor(cell, yTop, yTop - yBot, isSkirt, sr, sg, sb);
+        computeSideColor(cell, yTop, yTop - yBot, isSkirt || seamOverlap, sr, sg, sb);
         s.valid = true;
         s.isSkirt = isSkirt;
         s.yTop = static_cast<int16_t>(yTop);
