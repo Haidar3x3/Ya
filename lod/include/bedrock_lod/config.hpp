@@ -25,7 +25,7 @@ struct LodConfig {
     bool        enableCaveCulling{true};           // Skips buried strata below caveCullingHeight
     int         caveCullingHeight{48};             // World Y threshold for deep underground culling
     bool        enableWaterPass{true};             // Separate water pass
-    int         hideRadiusChunks{5};                 // LOD is hidden only this close; beyond, it sits under real chunks
+    int         hideRadiusChunks{0};                 // 0 = follow the game's render distance
     bool        enableFogHandover{true};           // Smooth fog blend matching Bedrock sky fog
     bool        enableDitherTransition{true};      // 4x4 Bayer ordered dither at vanilla hand-off
     bool        enableMicroTexture{true};          // Procedural voxel pixel-grain sub-texturing on greedy quads

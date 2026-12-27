@@ -168,6 +168,7 @@ public:
     static float loadedVanillaRadiusBlocks() noexcept;
 
     /// Returns last detected Bedrock dimension id (0=Overworld, 1=Nether, 2=End).
+    static void setGameViewChunks(int chunks) noexcept;
     static int currentDimensionId() noexcept;
 
     /// Updates live runtime hook settings (called when user changes sliders/toggles in ModMenu).

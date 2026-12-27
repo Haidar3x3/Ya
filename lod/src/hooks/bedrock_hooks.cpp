@@ -537,7 +537,7 @@ std::atomic<bool>     gStructureScanEnabled{true};
 std::atomic<int>      gCaptureBudgetPerTick{6};
 std::atomic<int>      gLodMaxDistBlocks{640};
 std::atomic<int>      gHideRadiusChunks{5};
-std::atomic<float>    gPlayerY{64.0f};
+std::atomic<int>      gGameViewChunks{0};  // render distance from options.txt, 0 = unknown
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
 std::atomic<float>    gLastVanillaFogEnd{128.0f};
@@ -1279,10 +1279,9 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         const float fogEnd = gLastVanillaFogEnd.load(std::memory_order_relaxed);
         const int fogR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 2 : LoadedChunkGrid::kRadius;
         // What the game really draws can be much smaller than what it has loaded.
-        int drawnR = std::min(fogR, gHideRadiusChunks.load(std::memory_order_relaxed));
-        // High above the ground the game draws less of it, so hide less and less LOD.
-        const float up = std::max(0.0f, (gPlayerY.load(std::memory_order_relaxed) - 100.0f) / 16.0f);
-        drawnR = static_cast<int>(std::sqrt(std::max(0.0f, static_cast<float>(drawnR * drawnR) - up * up)));
+        const int userR = gHideRadiusChunks.load(std::memory_order_relaxed);  // 0 = automatic
+        const int viewR = gGameViewChunks.load(std::memory_order_relaxed);
+        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 1 : fogR);
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
@@ -1293,7 +1292,7 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
                 for (int oz = -1; oz <= 1 && surrounded; ++oz)
                     surrounded = fresh.count({k.x + ox, k.z + oz}) != 0;
             const bool inRange = dx * dx + dz * dz <= drawnR * drawnR;
-            const bool nearPlayer = up < 3.0f && std::abs(dx) <= 2 && std::abs(dz) <= 2;
+            const bool nearPlayer = std::abs(dx) <= 2 && std::abs(dz) <= 2;
             if (nearPlayer || (surrounded && inRange)) {
                 drawn.insert(k);
                 drawnGrid.mark(k.x, k.z);
@@ -1354,7 +1353,6 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
 
     updateCameraStateFromPlayer(player, const_cast<Vec3Raw&>(pos));
 
-    gPlayerY.store(pos.y, std::memory_order_relaxed);
     const int pcx = static_cast<int>(std::floor(pos.x / 16.0f));
     const int pcz = static_cast<int>(std::floor(pos.z / 16.0f));
 
@@ -1496,6 +1494,7 @@ void hook_renderLevel(void* levelRenderer, void* screenContext, void* view) {
     const float fogB = std::clamp(*reinterpret_cast<const float*>(lrpBytes + Offsets::LRP_FogColorBlue),  0.0f, 1.0f);
     const float loadedR = gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed);
     const float vanillaFogEnd = std::clamp(std::max(loadedR, gLastVanillaFogEnd.load(std::memory_order_relaxed)), 64.0f, 1024.0f);
+    const int viewChunks = gGameViewChunks.load(std::memory_order_relaxed);
     const float lodMax = static_cast<float>(gLodMaxDistBlocks.load(std::memory_order_relaxed));
 
     WorldRenderContext ctx;
@@ -1514,7 +1513,7 @@ void hook_renderLevel(void* levelRenderer, void* screenContext, void* view) {
     ctx.view.cameraHorizWeight = gCameraHorizWeight.load(std::memory_order_relaxed);
     ctx.view.hasCameraForward  = gHasCameraForward.load(std::memory_order_relaxed);
     const float fogLum = 0.2126f * fogR + 0.7152f * fogG + 0.0722f * fogB;
-    ctx.view.vanillaRenderDistance = vanillaFogEnd;
+    ctx.view.vanillaRenderDistance = viewChunks > 0 ? static_cast<float>(viewChunks * 16) : vanillaFogEnd;
     ctx.view.fogStart       = std::max(vanillaFogEnd, lodMax * 0.80f);
     ctx.view.fogEnd         = lodMax * 1.06f;
     ctx.view.fogColor       = {fogR, fogG, fogB};
@@ -1591,6 +1590,14 @@ bool BedrockHooks::copyLoadedChunkGrid(LoadedChunkGrid& outGrid) noexcept {
 
 float BedrockHooks::loadedVanillaRadiusBlocks() noexcept {
     return gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed);
+}
+
+void BedrockHooks::setGameViewChunks(int chunks) noexcept {
+#if defined(__ANDROID__)
+    gGameViewChunks.store(chunks, std::memory_order_relaxed);
+#else
+    (void)chunks;
+#endif
 }
 
 int BedrockHooks::currentDimensionId() noexcept {
@@ -1732,7 +1739,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.4 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.5 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

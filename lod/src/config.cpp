@@ -99,7 +99,7 @@ void LodConfig::applyRecommendedPreset() noexcept {
     enableMicroTexture          = true;
     colorVibrance               = 1.12f;
     fadeStartRatio              = 0.90f;
-    hideRadiusChunks            = 5;
+    hideRadiusChunks            = 0;
     fadeEndRatio                = 1.02f;
     lodDepthBias                = 0.06f;
     waterLevelInset             = 0.125f;
@@ -145,7 +145,7 @@ bool LodConfig::loadFromFile(const std::string& path) {
     parseBool(json, "enableCaveCulling", enableCaveCulling);
     parseInt(json, "caveCullingHeight", caveCullingHeight, -64, 256);
     parseBool(json, "enableWaterPass", enableWaterPass);
-    parseInt(json, "hideRadiusChunks", hideRadiusChunks, 2, 28);
+    parseInt(json, "hideRadiusChunks", hideRadiusChunks, 0, 28);
     parseBool(json, "enableFogHandover", enableFogHandover);
     parseBool(json, "enableDitherTransition", enableDitherTransition);
     parseBool(json, "enableMicroTexture", enableMicroTexture);

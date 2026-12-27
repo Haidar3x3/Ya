@@ -79,8 +79,8 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
         return n;
     };
 
-    b.node(makeNode("hideRadiusChunks", "general", "Hide LOD Within (chunks)", "Lower it if you see a ring of holes.",
-                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.hideRadiusChunks), "2", "28", "1"));
+    b.node(makeNode("hideRadiusChunks", "general", "Hide LOD Within (0 = auto)", "0 = follow your render distance.",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.hideRadiusChunks), "0", "28", "1"));
     b.node(makeNode("applyRecommendedPreset", "general", "Apply Recommended Preset", "Sets balanced v2.7.0 defaults (512m, 40k quads, verify solid + fill blank).",
                     ConfigControlTypeV2::Button, "true"));
     b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks (up to 4096).",
@@ -190,6 +190,19 @@ void rememberUserSetting(std::string_view key, std::string_view value) {
     out << "}\n";
 }
 
+int readViewDistanceChunks(const std::vector<std::string>& worldsDirs) {
+    for (const auto& worlds : worldsDirs) {
+        std::ifstream in(std::filesystem::path(worlds).parent_path() / "minecraftpe" / "options.txt");
+        for (std::string line; std::getline(in, line);) {
+            if (line.rfind("gfx_viewdistance:", 0) != 0) continue;
+            const int v = std::atoi(line.c_str() + 17);
+            const int chunks = v > 96 ? v / 16 : v;  // stored in blocks
+            return (chunks >= 4 && chunks <= 96) ? chunks : 0;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 BedrockLodMod& BedrockLodMod::instance() {
@@ -256,10 +269,10 @@ bool BedrockLodMod::load() {
             if (it != user.end()) {
                 const int maxD = std::clamp(std::atoi(it->second.c_str()), 128, 4096);
                 mConfig.lodRenderDistanceBlocks = maxD;
-                mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 160, 384);
-                mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 52 / 100);
-                mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 74 / 100);
-                mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 92 / 100);
+                mConfig.lod0MaxDistance = std::clamp(maxD * 22 / 100, 160, 208);
+                mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 36 / 100);
+                mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 58 / 100);
+                mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 84 / 100);
             }
         }
     }
@@ -299,7 +312,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.4 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.5 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -403,10 +416,10 @@ void BedrockLodMod::applyConfigChange(bool rescaleRings) {
     const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 4096);
     mConfig.lodRenderDistanceBlocks = maxD;
     if (rescaleRings) {
-        mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 144, 320);
-        mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 54 / 100);
-        mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 76 / 100);
-        mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 92 / 100);
+        mConfig.lod0MaxDistance = std::clamp(maxD * 22 / 100, 160, 208);
+        mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 36 / 100);
+        mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 58 / 100);
+        mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 84 / 100);
     }
     mConfig.biomeBlendRadius = std::clamp(mConfig.biomeBlendRadius, 0, 2);
     mConfig.colorVibrance = std::clamp(mConfig.colorVibrance, 0.80f, 1.40f);
@@ -457,7 +470,7 @@ void BedrockLodMod::registerModMenu() {
             rememberUserSetting(key, value);
         }
         if (key == "hideRadiusChunks") {
-            mConfig.hideRadiusChunks = std::clamp(std::atoi(std::string(value).c_str()), 2, 28);
+            mConfig.hideRadiusChunks = std::clamp(std::atoi(std::string(value).c_str()), 0, 28);
         } else if (key == "lodRenderDistanceBlocks") {
             mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 4096);
             rescaleRings = true;
@@ -574,12 +587,12 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.4 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.5 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
-        .config("hideRadiusChunks", "Hide LOD Within (chunks)", ConfigType::SliderInt,
-                std::to_string(mConfig.hideRadiusChunks), "2", "28")
+        .config("hideRadiusChunks", "Hide LOD Within (0 = auto)", ConfigType::SliderInt,
+                std::to_string(mConfig.hideRadiusChunks), "0", "28")
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
                 std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
         .config("maxQuadsPerFrame", "Max Quads / Frame", ConfigType::SliderInt,
@@ -648,8 +661,8 @@ void BedrockLodMod::registerModMenu() {
                .defaultEnabled(mConfig.enabled)
                .hideInHudEditor(true)
                .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
-               .config("hideRadiusChunks", "Hide LOD Within (chunks)", ConfigType::SliderInt,
-                       std::to_string(mConfig.hideRadiusChunks), "2", "28")
+               .config("hideRadiusChunks", "Hide LOD Within (0 = auto)", ConfigType::SliderInt,
+                       std::to_string(mConfig.hideRadiusChunks), "0", "28")
                .config("lodRenderDistanceBlocks", "Max LOD Distance", ConfigType::SliderInt,
                        std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
                .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
@@ -878,6 +891,19 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
             BedrockHooks::instance().appendDiagLog(
                 "[worldgen] Switched active world seed -> " + std::to_string(info.seed) +
                 " (" + (info.levelName.empty() ? "unnamed" : info.levelName) + ")");
+        }
+    }
+
+    // Read the real render distance from the game's own options file.
+    static double lastViewReadMs = -1.0e9;
+    if (now - lastViewReadMs >= 5000.0) {
+        lastViewReadMs = now;
+        static int lastChunks = -1;
+        const int chunks = readViewDistanceChunks(candidateMinecraftWorldsDirs(mConfigDir, mDataDir));
+        if (chunks != lastChunks) {
+            lastChunks = chunks;
+            BedrockHooks::setGameViewChunks(chunks);
+            BedrockHooks::instance().appendDiagLog("[view] game render distance = " + std::to_string(chunks) + " chunks (0 = not found)");
         }
     }
 
