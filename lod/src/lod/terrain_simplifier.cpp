@@ -227,7 +227,7 @@ void buildLayer(
 
     // 2. Vertical side faces (exposed cliffs/steps + perimeter skirts) with optional 1D greedy merging.
     const int minCaveY = opts.enableCaveCulling ? opts.caveCullingHeight : kMinWorldY;
-    const int cappedSkirtDrop = std::min(std::max(1, opts.skirtDepthBlocks), 6);
+    const int cappedSkirtDrop = std::min(std::max(12, opts.skirtDepthBlocks), 16);
 
     auto computeSideColor = [&](const TopCell& cell, int yTop, int dropBlocks, bool isSkirt,
                                 uint8_t& sr, uint8_t& sg, uint8_t& sb) noexcept {

@@ -1275,14 +1275,16 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
     // draw it, and stops at the render distance. Hiding LOD there leaves an empty ring.
     {
         const float fogEnd = gLastVanillaFogEnd.load(std::memory_order_relaxed);
-        const int drawnR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 1 : LoadedChunkGrid::kRadius;
+        const int drawnR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 2 : LoadedChunkGrid::kRadius;
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
         for (const auto& k : fresh) {
             const int dx = k.x - pcx, dz = k.z - pcz;
-            const bool surrounded = fresh.count({k.x + 1, k.z}) && fresh.count({k.x - 1, k.z}) &&
-                                    fresh.count({k.x, k.z + 1}) && fresh.count({k.x, k.z - 1});
+            bool surrounded = true;  // all 8 neighbours, or the game may not have built it yet
+            for (int ox = -1; ox <= 1 && surrounded; ++ox)
+                for (int oz = -1; oz <= 1 && surrounded; ++oz)
+                    surrounded = fresh.count({k.x + ox, k.z + oz}) != 0;
             const bool inRange = dx * dx + dz * dz <= drawnR * drawnR;
             const bool nearPlayer = std::abs(dx) <= 2 && std::abs(dz) <= 2;
             if (nearPlayer || (surrounded && inRange)) {
@@ -1721,7 +1723,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.1 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.2 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

@@ -1057,8 +1057,8 @@ void testV16AntiZFightingAndDetail() {
     rCfg.fillBlankLoadedChunks = false;
     rCfg.enableMicroTexture = false;
     maskRenderer.renderViaTessellator(rv, rCfg, sCtx, &dayCap, &fakeMat, fns, rsMasked, nullptr, &partialGrid);
-    check(dayCap.quads == 3,
-          "Multi-chunk LOD1 greedy quad clips around loaded chunk (0,0) keeping 3 unloaded sub-chunks",
+    check(dayCap.quads == 5,
+          "Multi-chunk LOD1 quad clips around loaded chunk (0,0): 3 tops plus 2 stitching walls",
           "remainingQuads=" + std::to_string(dayCap.quads));
 
     // Verify skyBrightness dims terrain colors at night vs day on a non-masked section.

@@ -1110,6 +1110,48 @@ void LodRenderer::renderViaTessellator(
             if (batchQuads >= kMaxQuadsPerBatch) {
                 flushBatch();
             }
+
+            // Stitch to real terrain: wherever a LOD top ends against a chunk the game is drawing,
+            // hang a short wall from that edge so a height mismatch cannot show the void.
+            if (!isWater && useGrid && q.faceDir == 1) {
+                const int bx = item.sec->pos.worldMinX();
+                const int bz = item.sec->pos.worldMinZ();
+                const float x0 = item.hasOverrideBounds ? item.ovMinX : q.minX;
+                const float x1 = item.hasOverrideBounds ? item.ovMaxX : q.maxX;
+                const float z0 = item.hasOverrideBounds ? item.ovMinZ : q.minZ;
+                const float z1 = item.hasOverrideBounds ? item.ovMaxZ : q.maxZ;
+                constexpr float kDrop = 12.0f;
+                auto wall = [&](float ax, float az, float cx2, float cz2) {
+                    ensureOpen();
+                    fns.color(tessellator, cr * 0.8f, cg * 0.8f, cb * 0.8f, ca);
+                    // Both windings, so it is visible whichever way the material culls.
+                    emitVert(ax, topLy, az);   emitVert(ax, topLy - kDrop, az);
+                    emitVert(cx2, topLy - kDrop, cz2); emitVert(cx2, topLy, cz2);
+                    emitVert(cx2, topLy, cz2); emitVert(cx2, topLy - kDrop, cz2);
+                    emitVert(ax, topLy - kDrop, az);   emitVert(ax, topLy, az);
+                    batchQuads += 2;
+                    opaqueTris += 4;
+                    if (batchQuads + 2 >= kMaxQuadsPerBatch) flushBatch();
+                };
+                // Walk an edge in chunk-sized pieces; 'fixed' is the edge, 'out' the block beyond it.
+                auto edge = [&](bool alongZ, float fixed, float out, float from, float to) {
+                    if (std::fabs(fixed / 16.0f - std::round(fixed / 16.0f)) > 0.01f) return;
+                    for (float a = from; a < to - 0.05f;) {
+                        const float b = std::min(to, (std::floor(a / 16.0f) + 1.0f) * 16.0f);
+                        const int wx = (alongZ ? bx + static_cast<int>(std::floor(fixed + out)) : bx + static_cast<int>(std::floor(a + 0.1f)));
+                        const int wz = (alongZ ? bz + static_cast<int>(std::floor(a + 0.1f)) : bz + static_cast<int>(std::floor(fixed + out)));
+                        if (loadedGrid->contains(wx >> 4, wz >> 4)) {
+                            if (alongZ) wall(fixed, a, fixed, b);
+                            else        wall(a, fixed, b, fixed);
+                        }
+                        a = b;
+                    }
+                };
+                edge(true,  x0, -0.5f, z0, z1);
+                edge(true,  x1,  0.5f, z0, z1);
+                edge(false, z0, -0.5f, x0, x1);
+                edge(false, z1,  0.5f, x0, x1);
+            }
             }
         }
         flushBatch();
