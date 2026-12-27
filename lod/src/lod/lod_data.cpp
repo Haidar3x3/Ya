@@ -182,7 +182,7 @@ DataColumn mergeColumns2x2(
             }
         }
     }
-    if (subCount >= 2) {
+    if (subCount >= 3) {
         const int avgMin = subMinSum / subCount;
         const int avgMax = std::max(avgMin + 1, subMaxSum / subCount);
         // Insert sorted top-down.

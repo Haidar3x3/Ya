@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "bedrock_lod/config.hpp"
 #include "bedrock_lod/terrain_simplifier.hpp"
@@ -48,6 +49,7 @@ struct TessQuad {
     float minX{0.0f}, maxX{0.0f};
     float minZ{0.0f}, maxZ{0.0f};
     float r{1.0f}, g{1.0f}, b{1.0f}, a{1.0f};
+    float texMul{1.0f};         // Pre-baked world-space voxel grain multiplier (zero per-frame hash cost)
     uint8_t flags{0};
     uint8_t faceDir{1};         // FaceDir (0..5) for O(1) CPU back-face culling
     bool isWater{false};
@@ -87,6 +89,9 @@ public:
     /// Removes cached/GPU buffers for an evicted section.
     void removeSection(const SectionPos& pos);
 
+    /// Removes any uploaded/cached sections farther than maxRadiusBlocks from cameraPos.
+    void pruneFarSections(const Vec3d& cameraPos, float maxRadiusBlocks);
+
     /// Removes all cached/GPU section buffers.
     void clearSections();
 
@@ -115,7 +120,9 @@ public:
         bool isWater,
         float skyBrightness = 1.0f,
         float skirtInsetBlocks = 0.10f,
-        float waterLevelInset = 0.125f);
+        float waterLevelInset = 0.125f,
+        int worldMinX = 0,
+        int worldMinZ = 0);
 
     /// Helper: computes distance-scaled downward depth bias for Z-fighting prevention.
     static float computeDepthBiasY(float baseBias, float horizDist, bool isWater, float waterInset) noexcept;
@@ -156,6 +163,7 @@ private:
     };
 
     bool compileShaders();
+    bool isAreaCoveredByFiner(const SectionPos& area) const noexcept;
     void evictOverlappingSections(const SectionPos& pos);
     void destroyGpuBuffer(GpuBufferPair& pair);
     bool uploadBufferPair(
@@ -177,10 +185,34 @@ private:
     int mLocIsWaterPass{-1};
 
     std::unordered_map<SectionPos, GpuSection, SectionPosHash> mGpuSections;
+    bool                                                       mSectionsDirty{true};
+    std::unordered_set<SectionPos, SectionPosHash>             mPartialAncestors;
+
+    struct SectionSlice {
+        float  dist{0.0f};
+        size_t start{0};
+        size_t end{0};
+    };
+
+    struct DrawSection {
+        const GpuSection* sec{nullptr};
+        Vec3f relOrigin{};
+        float dist{0.0f};
+        bool  needsChunkMask{false};
+        bool  needsFinerMask{false};
+        bool  isLoadedOverlay{false};
+    };
 
     // Reusable per-frame scratch queues (zero heap allocations after warmup).
+    std::vector<DrawSection>  mOpaqueSections;
+    std::vector<DrawSection>  mWaterSections;
+    std::vector<DrawSection>  mNearOpaque;
+    std::vector<DrawSection>  mFarOpaque;
+    std::vector<DrawSection>  mRemainingFar;
     std::vector<QuadDrawItem> mOpaqueDrawQueue;
     std::vector<QuadDrawItem> mWaterDrawQueue;
+    std::vector<SectionSlice> mOpaqueSlices;
+    std::vector<SectionSlice> mWaterSlices;
 };
 
 } // namespace bedrock_lod

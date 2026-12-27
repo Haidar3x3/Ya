@@ -109,7 +109,7 @@ private:
     mutable std::mutex mQueueMutex;
     std::condition_variable mQueueCv;
     std::priority_queue<BuildJob> mJobQueue;
-    std::unordered_set<SectionPos, SectionPosHash> mQueuedSet;
+    std::unordered_map<SectionPos, uint64_t, SectionPosHash> mQueuedRevs;
 
     mutable std::mutex mCompletedMutex;
     std::vector<std::shared_ptr<LodSectionMesh>> mCompletedQueue;

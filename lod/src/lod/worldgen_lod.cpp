@@ -181,7 +181,8 @@ struct Rgb {
 
 // Saturated Minecraft Bedrock-matched surface palette per real 1.21 biome ID.
 void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
-                         Rgb& outRgb, bool& outFrozenWater, bool& outForest) noexcept
+                         Rgb& outRgb, bool& outFrozenWater, bool& outForest,
+                         float continentalness = 0.0f) noexcept
 {
     outFrozenWater = false;
     outForest = false;
@@ -246,11 +247,13 @@ void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
             outRgb = {238, 244, 250};
             break;
         case snowy_slopes:
+            outRgb = (y >= 84 || n > 0.32f) ? Rgb{240, 246, 252} : Rgb{152, 168, 184};
+            break;
         case frozen_peaks:
-            outRgb = (y >= 98 || n > 0.35f) ? Rgb{240, 246, 252} : Rgb{152, 168, 184};
+            outRgb = (y >= 82 || n > 0.28f) ? Rgb{240, 246, 252} : Rgb{152, 168, 184};
             break;
         case jagged_peaks:
-            outRgb = (y >= 118) ? Rgb{242, 246, 252} : Rgb{124, 128, 134};
+            outRgb = (y >= 100) ? Rgb{242, 246, 252} : Rgb{132, 136, 142};
             break;
         case stony_peaks:
             outRgb = (n > 0.62f) ? Rgb{176, 176, 172} : Rgb{126, 126, 130};
@@ -258,8 +261,8 @@ void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
         case mountains:
         case mountain_edge:
         case wooded_mountains:
-            outRgb = (y >= 112) ? Rgb{234, 240, 246}
-                   : (y >= 92)  ? Rgb{126, 128, 130}
+            outRgb = (y >= 104) ? Rgb{234, 240, 246}
+                   : (y >= 88)  ? Rgb{126, 128, 130}
                                 : Rgb{108, 152, 80};
             outForest = (biomeId == wooded_mountains && y < 94);
             break;
@@ -360,17 +363,9 @@ void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
             break;
     }
 
-    // Only transition true low sandy shorelines (keep riverbanks & swamps lush green).
-    if (!outFrozenWater && y >= 61 && y <= 63 &&
-        biomeId != stone_shore && biomeId != snowy_tundra &&
-        biomeId != badlands && biomeId != eroded_badlands &&
-        biomeId != swamp && biomeId != mangrove_swamp &&
-        biomeId != river && biomeId != frozen_river) {
-        if (n > 0.56f) {
-            outRgb = {222, 204, 146};
-            outForest = false;
-        }
-    }
+    // Leave shoreline sand strictly to real beach and desert biomes so plains, forests,
+    // meadows, and mountain bases never show stray yellow sand blotches.
+    (void)continentalness;
 }
 
 struct ClimateSnapshot {
@@ -496,6 +491,8 @@ BedrockLevelDatInfo detectLatestWorldLevelDat(const std::vector<std::string>& wo
 
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
             if (ec || !entry.is_directory(ec)) continue;
+            const auto dbPath = entry.path() / "db";
+            if (!std::filesystem::is_directory(dbPath, ec)) continue;
             const auto datPath = entry.path() / "level.dat";
             if (!std::filesystem::exists(datPath, ec)) continue;
 
@@ -560,7 +557,7 @@ constexpr size_t kMaxRealAnchors = 256;
 
 static float evalAnchorOffset(const std::vector<RealBorderAnchor>& anchors, int wx, int wz) noexcept {
     if (anchors.empty()) return 0.0f;
-    constexpr float kMaxRadius = 96.0f;
+    constexpr float kMaxRadius = 24.0f;
     constexpr float kMaxRadius2 = kMaxRadius * kMaxRadius;
     float weightedSum = 0.0f;
     float weightTotal = 0.0f;
@@ -575,7 +572,7 @@ static float evalAnchorOffset(const std::vector<RealBorderAnchor>& anchors, int 
         weightTotal += w;
     }
     if (weightTotal <= 1e-4f) return 0.0f;
-    return std::clamp(weightedSum / weightTotal, -24.0f, 24.0f);
+    return std::clamp(weightedSum / weightTotal, -3.0f, 3.0f);
 }
 
 struct WorldGenLod::Impl {
@@ -718,12 +715,12 @@ inline void evalColumnFromClimate(
     const float fineRelief = valueNoise2D(fwx * 0.065f, fwz * 0.065f, snap.seedHash ^ 0xC3A1u) - 0.50f;
 
     if (c > -0.18f) {
-        yFloat += fineRelief * (1.8f + hillFactor * 2.6f);
-        if (pv > 0.35f && e < -0.25f) {
-            yFloat += (pv - 0.35f) * hillFactor * (5.5f * ridge);
+        yFloat += fineRelief * (0.9f + hillFactor * 1.1f);
+        if (pv > 0.30f && e < -0.22f) {
+            yFloat += (pv - 0.30f) * hillFactor * (3.2f * ridge);
         }
     } else {
-        yFloat += fineRelief * 1.6f;
+        yFloat += fineRelief * 0.9f;
     }
 
     int surfaceY = std::clamp(static_cast<int>(std::lround(yFloat)), 12, 256);
@@ -738,12 +735,30 @@ inline void evalColumnFromClimate(
         static_cast<int64_t>(w * 10000.0f)
     };
     outBiomeId = climateToBiome(MC_26_4, reinterpret_cast<const uint64_t*>(npSurface), nullptr);
-    // Keep carved rivers cleanly underwater so distant channels match natural Bedrock rivers.
-    if ((outBiomeId == river || outBiomeId == frozen_river) && surfaceY >= 61 && surfaceY <= 65) {
-        surfaceY = 58;
+
+    // Deterministic ridge height lift approximating Bedrock's factor + jaggedness spline
+    // on mountain biomes so distant peaks stay tall and snowy rather than flattening to hills.
+    const bool isPeakBiome =
+        (outBiomeId == jagged_peaks || outBiomeId == frozen_peaks ||
+         outBiomeId == snowy_slopes || outBiomeId == stony_peaks ||
+         outBiomeId == grove || outBiomeId == mountains ||
+         outBiomeId == wooded_mountains);
+    if (isPeakBiome && e < 0.0f && pv > 0.1f) {
+        const float peakMask = std::clamp((-e) * 1.35f, 0.0f, 1.0f) *
+                               std::clamp((pv - 0.1f) * 1.25f, 0.0f, 1.0f);
+        const float peakAmp = (outBiomeId == jagged_peaks || outBiomeId == frozen_peaks) ? 28.0f
+                            : (outBiomeId == snowy_slopes || outBiomeId == stony_peaks)  ? 18.0f
+                                                                                         : 10.0f;
+        yFloat += peakMask * peakAmp * (0.45f + 0.55f * ridge);
+        surfaceY = std::clamp(static_cast<int>(std::lround(yFloat)), 12, 256);
+    }
+
+    // Keep carved rivers gently underwater without exaggerating trenches.
+    if ((outBiomeId == river || outBiomeId == frozen_river) && surfaceY >= 61 && surfaceY <= 63) {
+        surfaceY = 60;
     }
     outSurfaceY = surfaceY;
-    biomeSurfacePalette(outBiomeId, surfaceY, snap.seedHash, wx, wz, outRgb, outFrozenWater, outForest);
+    biomeSurfacePalette(outBiomeId, surfaceY, snap.seedHash, wx, wz, outRgb, outFrozenWater, outForest, c);
 }
 
 void sampleWithCache(const ClimateSnapshot& snap, LatticeNodeCache* cache, int wx, int wz,
@@ -797,7 +812,7 @@ inline TreeCrownSample sampleTreeCrown(
     int surfaceY, uint32_t seedHash, int wx, int wz) noexcept
 {
     TreeCrownSample out{};
-    if (level > LodLevel::Lod3 || isFrozen || surfaceY < 64 || surfaceY > 148) {
+    if (level > LodLevel::Lod0 || isFrozen || surfaceY < 64 || surfaceY > 148) {
         return out;
     }
 
@@ -920,11 +935,16 @@ inline TreeCrownSample sampleTreeCrown(
             int hDelta = 0;
             if (shape == 1) {
                 const float distRatio = std::sqrt(d2) / radius;
-                hDelta = hCap - static_cast<int>(std::floor(distRatio * static_cast<float>(hCap - 1)));
+                hDelta = (distRatio < 0.28f) ? hCap
+                       : (distRatio < 0.54f) ? std::max(2, hCap - 1)
+                       : (distRatio < 0.78f) ? std::max(1, hCap - 3)
+                                             : std::max(1, hCap - 5);
             } else if (shape == 2) {
-                hDelta = (normD2 < 0.36f) ? hCap : std::max(2, hCap - 1);
+                hDelta = (normD2 < 0.32f) ? hCap : ((normD2 < 0.70f) ? std::max(2, hCap - 1) : std::max(1, hCap - 2));
+            } else if (shape == 3) {
+                hDelta = (normD2 < 0.30f) ? hCap : ((normD2 < 0.65f) ? std::max(3, hCap - 1) : std::max(2, hCap - 3));
             } else {
-                hDelta = hCap - static_cast<int>(std::floor(normD2 * 2.3f));
+                hDelta = (normD2 < 0.30f) ? hCap : ((normD2 < 0.62f) ? std::max(2, hCap - 1) : std::max(1, hCap - 2));
             }
             hDelta = std::max(1, hDelta);
 
@@ -989,14 +1009,14 @@ void WorldGenLod::recordRealAnchor(const LodSectionData& realSection) noexcept {
             // top->maxY() is exclusive (surfaceY + 1), while genY is inclusive surfaceY.
             const int realSurfaceY = top->maxY() - 1;
             const int diff = realSurfaceY - genY;
-            if (std::abs(diff) > 28) continue;
+            if (std::abs(diff) > 8) continue;
             sumDiff += static_cast<double>(diff);
             ++samples;
         }
     }
     if (samples < 4) return;
 
-    const float avgDelta = std::clamp(static_cast<float>(sumDiff / samples), -16.0f, 16.0f);
+    const float avgDelta = std::clamp(static_cast<float>(sumDiff / samples), -3.0f, 3.0f);
     const int32_t cx = baseX + kSectionCells / 2;
     const int32_t cz = baseZ + kSectionCells / 2;
 
@@ -1126,16 +1146,43 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
     };
 
     std::vector<SampleCell> grid(static_cast<size_t>(gridW * gridW));
+    auto isMountainPeakBiome = [](int b) noexcept -> bool {
+        return b == jagged_peaks || b == frozen_peaks || b == snowy_slopes ||
+               b == stony_peaks || b == grove || b == mountains || b == wooded_mountains;
+    };
+    const bool peakPreserve = (pos.level >= LodLevel::Lod2 && snap->generatorType != 2 && step >= 4);
+    const int subOff = step / 4;
     for (int gx = 0; gx < gridW; ++gx) {
-        const int wx = baseX + (gx - samplePad) * step + step / 2;
+        const int cellMinX = baseX + (gx - samplePad) * step;
+        const int wxCenter = cellMinX + step / 2;
         for (int gz = 0; gz < gridW; ++gz) {
-            const int wz = baseZ + (gz - samplePad) * step + step / 2;
+            const int cellMinZ = baseZ + (gz - samplePad) * step;
+            const int wzCenter = cellMinZ + step / 2;
             auto& sc = grid[static_cast<size_t>(gx * gridW + gz)];
-            sampleWithCache(*snap, &lattice, wx, wz, sc.y, sc.biome, sc.rgb, sc.frozen, sc.forest);
+            int bestWx = wxCenter;
+            int bestWz = wzCenter;
+            sampleWithCache(*snap, &lattice, wxCenter, wzCenter, sc.y, sc.biome, sc.rgb, sc.frozen, sc.forest);
+            if (peakPreserve) {
+                // Only preserve highest sub-cell on true mountain/peak biomes so rolling hills
+                // and plains are never inflated into blocky flat-topped mesa plateaus.
+                for (int sx = 0; sx < 2; ++sx) {
+                    const int swx = cellMinX + (sx == 0 ? subOff : (step - subOff));
+                    for (int sz = 0; sz < 2; ++sz) {
+                        const int swz = cellMinZ + (sz == 0 ? subOff : (step - subOff));
+                        SampleCell cand{};
+                        sampleWithCache(*snap, &lattice, swx, swz, cand.y, cand.biome, cand.rgb, cand.frozen, cand.forest);
+                        if (isMountainPeakBiome(cand.biome) && (!isMountainPeakBiome(sc.biome) || cand.y > sc.y)) {
+                            sc = cand;
+                            bestWx = swx;
+                            bestWz = swz;
+                        }
+                    }
+                }
+            }
             if (!anchors.empty()) {
                 const float seaFade = std::clamp(static_cast<float>(sc.y - (kSeaLevel - 8)) / 10.0f, 0.0f, 1.0f);
                 if (seaFade > 0.01f) {
-                    const float off = evalAnchorOffset(anchors, wx, wz) * seaFade;
+                    const float off = evalAnchorOffset(anchors, bestWx, bestWz) * seaFade;
                     if (std::fabs(off) > 0.25f) {
                         sc.y = std::clamp(static_cast<int>(std::lround(sc.y + off)), kMinWorldY + 4, 238);
                     }
@@ -1148,8 +1195,8 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
         return grid[static_cast<size_t>(gx * gridW + gz)];
     };
 
-    // Finer step-2 quantization at near rings (LOD0-1) preserves crisp shading & biome transitions;
-    // step-4 at far rings (LOD2-4) maximizes greedy quad collapse.
+    // Crisp step-2 quantization at near rings (LOD0-1) and step-4 at far rings (LOD2-4)
+    // preserves subtle biome & slope detail while still enabling strong greedy merging.
     const int qStep = (pos.level <= LodLevel::Lod1) ? 2 : 4;
 
     for (int x = 0; x < kSectionCells; ++x) {
@@ -1176,11 +1223,13 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
             int g = sg / count;
             int b = sb / count;
 
-            // Subtle deterministic voxel grain so terrain reads as textured blocks instead of flat color.
-            const uint32_t gh = hashCoord(wx, wz, snap->seedHash ^ 0x7711u);
-            const int grain = (pos.level <= LodLevel::Lod1)
-                ? (static_cast<int>(gh % 13u) - 6)
-                : (static_cast<int>(gh % 9u) - 4);
+            // Crisp 2x2 patch grain on LOD0 (gentle amplitude) keeps distant grass/stone textured
+            // closer to real blocks while greedy meshing still collapses flat plains efficiently.
+            int grain = 0;
+            if (pos.level == LodLevel::Lod0) {
+                const uint32_t gh = hashCoord(floorDivInt(wx, 2), floorDivInt(wz, 2), snap->seedHash ^ 0x7711u);
+                grain = static_cast<int>(gh % 7u) - 3;
+            }
             const float hMul = std::clamp(0.96f + static_cast<float>(sc.y - 64) * 0.0014f, 0.90f, 1.10f);
             r = static_cast<int>(r * hMul) + grain;
             g = static_cast<int>(g * hMul) + grain;
@@ -1213,17 +1262,17 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
             if (!sc.frozen && surfaceY >= 63 &&
                 sc.biome != badlands && sc.biome != eroded_badlands &&
                 sc.biome != snowy_slopes && sc.biome != frozen_peaks) {
-                if (slope >= 1.10f) {
+                if (slope >= 1.45f) {
                     // Steep cliff band reveals stone instead of stretched green grass.
-                    r = (sandyBiome ? 210 : 124) + grain;
+                    r = (sandyBiome ? 210 : 122) + grain;
                     g = (sandyBiome ? 190 : 126) + grain;
-                    b = (sandyBiome ? 136 : 130) + grain;
+                    b = (sandyBiome ? 136 : 126) + grain;
                     surfaceFlags = sandyBiome ? kDataFlagSandCliff : 0;
                     onCliff = true;
-                } else if (slope >= 0.65f) {
-                    r = (sandyBiome ? 206 : 132) + grain;
-                    g = (sandyBiome ? 186 : 98) + grain;
-                    b = (sandyBiome ? 132 : 68) + grain;
+                } else if (slope >= 0.85f) {
+                    r = (sandyBiome ? 206 : 112) + grain;
+                    g = (sandyBiome ? 186 : 108) + grain;
+                    b = (sandyBiome ? 132 : 76) + grain;
                     surfaceFlags = sandyBiome ? kDataFlagSandCliff : 0;
                     onCliff = true;
                 }
@@ -1238,12 +1287,9 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
                 if (crown.active) {
                     hasCanopy = true;
                     canopyY = surfaceY + crown.heightDelta;
-                    const int lr = crown.canopyRgb.r + grain;
-                    const int lg = crown.canopyRgb.g + grain;
-                    const int lb = crown.canopyRgb.b + (grain / 2);
-                    leafR = static_cast<uint8_t>((std::clamp(lr, 0, 255) / qStep) * qStep);
-                    leafG = static_cast<uint8_t>((std::clamp(lg, 0, 255) / qStep) * qStep);
-                    leafB = static_cast<uint8_t>((std::clamp(lb, 0, 255) / qStep) * qStep);
+                    leafR = static_cast<uint8_t>((std::clamp(static_cast<int>(crown.canopyRgb.r), 0, 255) / qStep) * qStep);
+                    leafG = static_cast<uint8_t>((std::clamp(static_cast<int>(crown.canopyRgb.g), 0, 255) / qStep) * qStep);
+                    leafB = static_cast<uint8_t>((std::clamp(static_cast<int>(crown.canopyRgb.b), 0, 255) / qStep) * qStep);
                     // Forest floor underneath canopy stays slightly mossy-shaded.
                     r = static_cast<int>(r * 0.88f);
                     g = static_cast<int>(g * 0.90f);
@@ -1397,6 +1443,8 @@ const char* WorldGenLod::biomeName(int biomeId) noexcept {
         case plains: return "plains";
         case sunflower_plains: return "sunflower_plains";
         case desert: return "desert";
+        case desert_hills: return "desert_hills";
+        case desert_lakes: return "desert_lakes";
         case forest: return "forest";
         case flower_forest: return "flower_forest";
         case birch_forest: return "birch_forest";
@@ -1436,6 +1484,9 @@ const char* WorldGenLod::biomeName(int biomeId) noexcept {
         case wooded_mountains: return "windswept_forest";
         case gravelly_mountains: return "windswept_gravelly_hills";
         case mushroom_fields: return "mushroom_fields";
+        case sulfur_caves: return "sulfur_caves";
+        case dappled_forest: return "dappled_forest";
+        case ice_caves: return "ice_caves";
         default: return "unknown";
     }
 }

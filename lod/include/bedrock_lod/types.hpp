@@ -184,8 +184,10 @@ struct RuntimeStats {
 /// Fast lock-free-copyable 2D bitmap of currently-loaded vanilla chunks around the player.
 /// Replaces 60,000+ per-quad mutex/hash lookups per frame with a single ~3KB memcpy + O(1) array read.
 struct LoadedChunkGrid {
-    static constexpr int32_t kRadius = 28;
-    static constexpr int32_t kDim    = kRadius * 2 + 1;
+    static constexpr int32_t kRadius       = 28;
+    static constexpr int32_t kDim          = kRadius * 2 + 1;
+    static constexpr uint8_t kCellRaw      = 1u; // LevelChunk* exists in memory, not yet verified solid
+    static constexpr uint8_t kCellVerified = 2u; // Verified solid real terrain (always hide LOD)
 
     int32_t centerChunkX{0};
     int32_t centerChunkZ{0};
@@ -193,7 +195,8 @@ struct LoadedChunkGrid {
     int32_t maxLoadedX{0};
     int32_t minLoadedZ{1};
     int32_t maxLoadedZ{0};
-    bool    valid{false};
+    bool    valid{false};  // True only when at least one verified-solid chunk is marked
+    bool    hasRaw{false}; // True when at least one raw/unverified LevelChunk* is marked
     std::array<uint8_t, kDim * kDim> cells{};
 
     void reset(int32_t cx, int32_t cz) noexcept {
@@ -204,14 +207,24 @@ struct LoadedChunkGrid {
         minLoadedZ = 1;
         maxLoadedZ = 0;
         valid = false;
+        hasRaw = false;
         cells.fill(0);
+    }
+
+    void markRaw(int32_t cx, int32_t cz) noexcept {
+        const int32_t dx = cx - centerChunkX + kRadius;
+        const int32_t dz = cz - centerChunkZ + kRadius;
+        if (dx < 0 || dx >= kDim || dz < 0 || dz >= kDim) return;
+        cells[static_cast<size_t>(dx * kDim + dz)] |= kCellRaw;
+        hasRaw = true;
     }
 
     void mark(int32_t cx, int32_t cz) noexcept {
         const int32_t dx = cx - centerChunkX + kRadius;
         const int32_t dz = cz - centerChunkZ + kRadius;
         if (dx < 0 || dx >= kDim || dz < 0 || dz >= kDim) return;
-        cells[static_cast<size_t>(dx * kDim + dz)] = 1;
+        cells[static_cast<size_t>(dx * kDim + dz)] |= static_cast<uint8_t>(kCellRaw | kCellVerified);
+        hasRaw = true;
         if (!valid) {
             minLoadedX = maxLoadedX = cx;
             minLoadedZ = maxLoadedZ = cz;
@@ -230,7 +243,15 @@ struct LoadedChunkGrid {
         const int32_t dx = cx - centerChunkX + kRadius;
         const int32_t dz = cz - centerChunkZ + kRadius;
         if (dx < 0 || dx >= kDim || dz < 0 || dz >= kDim) return false;
-        return cells[static_cast<size_t>(dx * kDim + dz)] != 0;
+        return (cells[static_cast<size_t>(dx * kDim + dz)] & kCellVerified) != 0;
+    }
+
+    bool isRawLoaded(int32_t cx, int32_t cz) const noexcept {
+        if (!hasRaw) return false;
+        const int32_t dx = cx - centerChunkX + kRadius;
+        const int32_t dz = cz - centerChunkZ + kRadius;
+        if (dx < 0 || dx >= kDim || dz < 0 || dz >= kDim) return false;
+        return (cells[static_cast<size_t>(dx * kDim + dz)] & kCellRaw) != 0;
     }
 
     bool intersectsChunkRange(int32_t minCX, int32_t maxCX, int32_t minCZ, int32_t maxCZ) const noexcept {

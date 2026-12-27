@@ -79,6 +79,49 @@ void parseString(const std::string& json, const std::string& key, std::string& t
 
 } // namespace
 
+void LodConfig::applyRecommendedPreset() noexcept {
+    version                     = 5;
+    enabled                     = true;
+    lodRenderDistanceBlocks     = 512;
+    lod0MaxDistance             = 176;
+    lod1MaxDistance             = 272;
+    lod2MaxDistance             = 384;
+    lod3MaxDistance             = 512;
+    transitionHysteresis        = 0.08f;
+    enableSkirts                = true;
+    enableGreedyMeshing         = true;
+    enableVerticalGreedyMeshing = true;
+    enableCaveCulling           = true;
+    caveCullingHeight           = 48;
+    enableWaterPass             = true;
+    enableFogHandover           = true;
+    enableDitherTransition      = true;
+    enableMicroTexture          = true;
+    colorVibrance               = 1.12f;
+    fadeStartRatio              = 0.90f;
+    fadeEndRatio                = 1.02f;
+    lodDepthBias                = 0.06f;
+    waterLevelInset             = 0.125f;
+    skirtInsetBlocks            = 0.08f;
+    biomeBlendRadius            = 1;
+    maxUploadsPerFrame          = 10;
+    maxQuadsPerFrame            = 28000;
+    dynamicQualityScaling       = false;
+    enableDiskCache             = true;
+    enableDistantWorldGen       = true;
+    enableBorderStitching       = true;
+    autoPauseNonOverworld       = true;
+    enableStructureScan         = true;
+    autoCrackWhenEnoughBits     = true;
+    enableRenderDragonWorldHook = true;
+    enableFogOverride           = true;
+    enableChunkCapture          = true;
+    strictChunkSolidCheck       = true;
+    fillBlankLoadedChunks       = true;
+    emptyChunkRetryTicks        = 40;
+    chunkCaptureBudgetPerTick   = 2;
+}
+
 bool LodConfig::loadFromFile(const std::string& path) {
     std::ifstream in(path);
     if (!in.is_open()) return false;
@@ -102,8 +145,6 @@ bool LodConfig::loadFromFile(const std::string& path) {
     parseInt(json, "caveCullingHeight", caveCullingHeight, -64, 256);
     parseBool(json, "enableWaterPass", enableWaterPass);
     parseBool(json, "enableFogHandover", enableFogHandover);
-    parseBool(json, "enableHeightFog", enableHeightFog);
-    parseBool(json, "enableNoiseTexture", enableNoiseTexture);
     parseBool(json, "enableDitherTransition", enableDitherTransition);
     parseBool(json, "enableMicroTexture", enableMicroTexture);
     parseFloat(json, "colorVibrance", colorVibrance, 0.80f, 1.40f);
@@ -168,8 +209,6 @@ bool LodConfig::saveToFile(const std::string& path) const {
         << "  \"caveCullingHeight\": " << caveCullingHeight << ",\n"
         << "  \"enableWaterPass\": " << (enableWaterPass ? "true" : "false") << ",\n"
         << "  \"enableFogHandover\": " << (enableFogHandover ? "true" : "false") << ",\n"
-        << "  \"enableHeightFog\": " << (enableHeightFog ? "true" : "false") << ",\n"
-        << "  \"enableNoiseTexture\": " << (enableNoiseTexture ? "true" : "false") << ",\n"
         << "  \"enableDitherTransition\": " << (enableDitherTransition ? "true" : "false") << ",\n"
         << "  \"enableMicroTexture\": " << (enableMicroTexture ? "true" : "false") << ",\n"
         << "  \"colorVibrance\": " << colorVibrance << ",\n"
@@ -218,7 +257,7 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"lod1MaxDistance\": " << cfg.lod1MaxDistance << ",\n"
        << "  \"lod2MaxDistance\": " << cfg.lod2MaxDistance << ",\n"
        << "  \"lod3MaxDistance\": " << cfg.lod3MaxDistance << ",\n"
-       << "  \"transitionHysteresis\": 0.12,\n"
+       << "  \"transitionHysteresis\": " << cfg.transitionHysteresis << ",\n"
        << "  \"enableSkirts\": true,\n"
        << "  \"enableGreedyMeshing\": true,\n"
        << "  \"enableVerticalGreedyMeshing\": true,\n"
@@ -226,22 +265,20 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"caveCullingHeight\": 48,\n"
        << "  \"enableWaterPass\": true,\n"
        << "  \"enableFogHandover\": true,\n"
-       << "  \"enableHeightFog\": true,\n"
-       << "  \"enableNoiseTexture\": true,\n"
        << "  \"enableDitherTransition\": true,\n"
        << "  \"enableMicroTexture\": true,\n"
        << "  \"colorVibrance\": " << cfg.colorVibrance << ",\n"
-       << "  \"fadeStartRatio\": 0.88,\n"
-       << "  \"fadeEndRatio\": 1.02,\n"
-       << "  \"lodDepthBias\": 0.09,\n"
-       << "  \"waterLevelInset\": 0.125,\n"
+       << "  \"fadeStartRatio\": " << cfg.fadeStartRatio << ",\n"
+       << "  \"fadeEndRatio\": " << cfg.fadeEndRatio << ",\n"
+       << "  \"lodDepthBias\": " << cfg.lodDepthBias << ",\n"
+       << "  \"waterLevelInset\": " << cfg.waterLevelInset << ",\n"
        << "  \"skirtInsetBlocks\": " << cfg.skirtInsetBlocks << ",\n"
        << "  \"biomeBlendRadius\": " << cfg.biomeBlendRadius << ",\n"
        << "  \"workerThreads\": " << cfg.workerThreads << ",\n"
        << "  \"maxUploadsPerFrame\": " << cfg.maxUploadsPerFrame << ",\n"
        << "  \"maxQuadsPerFrame\": " << cfg.maxQuadsPerFrame << ",\n"
        << "  \"maxCacheMemoryMB\": 96,\n"
-       << "  \"dynamicQualityScaling\": true,\n"
+       << "  \"dynamicQualityScaling\": " << (cfg.dynamicQualityScaling ? "true" : "false") << ",\n"
        << "  \"targetFrameMs\": 16.6,\n"
        << "  \"enableDiskCache\": true,\n"
        << "  \"enableDistantWorldGen\": true,\n"
@@ -253,11 +290,11 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"enableRenderDragonWorldHook\": true,\n"
        << "  \"enableFogOverride\": true,\n"
        << "  \"enableChunkCapture\": true,\n"
-       << "  \"strictChunkSolidCheck\": true,\n"
+       << "  \"strictChunkSolidCheck\": " << (cfg.strictChunkSolidCheck ? "true" : "false") << ",\n"
        << "  \"fillBlankLoadedChunks\": " << (cfg.fillBlankLoadedChunks ? "true" : "false") << ",\n"
        << "  \"emptyChunkRetryTicks\": " << cfg.emptyChunkRetryTicks << ",\n"
        << "  \"chunkCaptureBudgetPerTick\": " << cfg.chunkCaptureBudgetPerTick << ",\n"
-       << "  \"enableEglHook\": false,\n"
+       << "  \"enableEglHook\": true,\n"
        << "  \"enableDemoTerrainFeed\": false,\n"
        << "  \"hookProfilePath\": \"hook_profiles.json\",\n"
        << "  \"logLevel\": \"info\"\n"
@@ -287,8 +324,6 @@ std::string LodConfig::defaultSchemaJson() {
     "caveCullingHeight": { "type": "integer", "title": "Cave Cull Height (Y)", "minimum": -64, "maximum": 256 },
     "enableWaterPass": { "type": "boolean", "title": "Water Surface Pass" },
     "enableFogHandover": { "type": "boolean", "title": "Atmospheric Fog Hand-over" },
-    "enableHeightFog": { "type": "boolean", "title": "Elevation Height Fog" },
-    "enableNoiseTexture": { "type": "boolean", "title": "LOD Noise Micro-Texture" },
     "enableDitherTransition": { "type": "boolean", "title": "Ordered Dither Fade" },
     "enableMicroTexture": { "type": "boolean", "title": "Voxel Micro-Texture Detail", "description": "Adds crisp procedural voxel grain to greedy quads so terrain looks textured instead of flat." },
     "colorVibrance": { "type": "number", "title": "Color Vibrance", "minimum": 0.80, "maximum": 1.40 },
@@ -302,7 +337,7 @@ std::string LodConfig::defaultSchemaJson() {
     "dynamicQualityScaling": { "type": "boolean", "title": "Dynamic Quality Scaling" },
     "targetFrameMs": { "type": "number", "title": "Target Frame Time (ms)", "minimum": 8.0, "maximum": 66.7 },
     "enableDiskCache": { "type": "boolean", "title": "Persistent Disk Cache (.blod)" },
-    "enableDistantWorldGen": { "type": "boolean", "title": "Generate Distant Terrain", "description": "Generates unvisited Overworld terrain beyond vanilla render distance using Minecraft 1.21 seed noise math (cubiomes)." },
+    "enableDistantWorldGen": { "type": "boolean", "title": "Generate Distant Terrain", "description": "Generates unvisited Overworld terrain beyond vanilla render distance using Minecraft 26.4 seed noise math (cubiomes)." },
     "enableBorderStitching": { "type": "boolean", "title": "Real Chunk Border Stitching", "description": "Smoothly anchors distant generated heights to real captured chunks." },
     "autoPauseNonOverworld": { "type": "boolean", "title": "Pause Gen in Nether/End", "description": "Automatically pauses Overworld cubiomes generation when inside the Nether or End." },
     "worldSeedOverride": { "type": "string", "title": "World Seed Override", "description": "Set to 'auto' to read RandomSeed from active world level.dat, or enter a numeric/text seed." },
@@ -312,8 +347,8 @@ std::string LodConfig::defaultSchemaJson() {
     "enableRenderDragonWorldHook": { "type": "boolean", "title": "RenderDragon World Pass Hook", "description": "Hooks LevelRenderer::render to draw 3D LOD terrain with Bedrock's camera and depth buffer." },
     "enableFogOverride": { "type": "boolean", "title": "Extend Vanilla Fog", "description": "Pushes Bedrock's near fog wall outward so distant LOD terrain remains visible." },
     "enableChunkCapture": { "type": "boolean", "title": "Live Terrain Capture", "description": "Samples loaded chunks from BlockSource and saves them to the .blod cache (overrides generated terrain)." },
-    "strictChunkSolidCheck": { "type": "boolean", "title": "Verify Solid Chunks", "description": "Prevents empty/uncompiled chunks from hiding LOD terrain." },
-    "fillBlankLoadedChunks": { "type": "boolean", "title": "Fill Blank Loaded Chunks", "description": "Renders depth-offset LOD0 under loaded chunks so blank/unmeshed holes stay filled automatically." },
+    "strictChunkSolidCheck": { "type": "boolean", "title": "Verify Solid Chunks", "description": "Verifies real solid terrain before hiding LOD so empty/unmeshed chunks do not leave holes." },
+    "fillBlankLoadedChunks": { "type": "boolean", "title": "Fill Blank Loaded Chunks", "description": "Draws depth-biased LOD0 only under unverified/blank chunks while ALWAYS hiding verified-solid real chunks." },
     "emptyChunkRetryTicks": { "type": "integer", "title": "Empty Chunk Retry Ticks", "minimum": 10, "maximum": 400 },
     "chunkCaptureBudgetPerTick": { "type": "integer", "title": "Chunk Capture Budget / Tick", "minimum": 1, "maximum": 16 },
     "enableEglHook": { "type": "boolean", "title": "Hook eglSwapBuffers (Fallback)" },

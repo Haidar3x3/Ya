@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <map>
 #include <sstream>
 
 #if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
@@ -79,9 +78,11 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
         return n;
     };
 
-    b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks.",
-                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodRenderDistanceBlocks), "128", "3072", "16"));
-    b.node(makeNode("enableDistantWorldGen", "general", "Generate Distant Terrain", "Synthesize unvisited Overworld terrain with cubiomes 1.21.",
+    b.node(makeNode("applyRecommendedPreset", "general", "Apply Recommended Preset", "Sets balanced v2.7.0 defaults (512m, 28k quads, verify solid + fill blank).",
+                    ConfigControlTypeV2::Button, "true"));
+    b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks (up to 4096).",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodRenderDistanceBlocks), "128", "4096", "32"));
+    b.node(makeNode("enableDistantWorldGen", "general", "Generate Distant Terrain", "Synthesize unvisited Overworld terrain with cubiomes 26.4.",
                     ConfigControlTypeV2::Toggle, cfg.enableDistantWorldGen ? "true" : "false"));
     b.node(makeNode("enableBorderStitching", "general", "Stitch Real Chunk Borders", "Smoothly anchor generated height near real captured chunks.",
                     ConfigControlTypeV2::Toggle, cfg.enableBorderStitching ? "true" : "false"));
@@ -121,9 +122,9 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
 
     b.node(makeNode("enableChunkCapture", "capture", "Live Terrain Capture", "Captures real loaded BlockSource chunks.",
                     ConfigControlTypeV2::Toggle, cfg.enableChunkCapture ? "true" : "false"));
-    b.node(makeNode("strictChunkSolidCheck", "capture", "Verify Solid Chunks", "Ignore empty placeholder chunks when masking LOD.",
+    b.node(makeNode("strictChunkSolidCheck", "capture", "Verify Solid Chunks", "Verify real terrain before hiding LOD so blank chunks never leave holes.",
                     ConfigControlTypeV2::Toggle, cfg.strictChunkSolidCheck ? "true" : "false"));
-    b.node(makeNode("fillBlankLoadedChunks", "capture", "Fill Blank Loaded Chunks", "Draws depth-offset LOD0 behind loaded chunks so blank/unmeshed holes stay filled.",
+    b.node(makeNode("fillBlankLoadedChunks", "capture", "Fill Blank Loaded Chunks", "Draws depth-biased LOD0 under blank/unverified chunks while always hiding verified real chunks.",
                     ConfigControlTypeV2::Toggle, cfg.fillBlankLoadedChunks ? "true" : "false"));
     b.node(makeNode("emptyChunkRetryTicks", "capture", "Empty Chunk Retry (ticks)", "Delay before retrying unpopulated chunks.",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.emptyChunkRetryTicks), "10", "200", "10"));
@@ -148,52 +149,17 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
 
 } // namespace
 
-namespace {
-
-// Settings the user changed in the menu live next to the worlds, outside the mod folder,
-// so they survive updating or deleting the mod. Untouched settings follow the new defaults.
-std::string gUserSettingsPath;
-
-std::map<std::string, std::string> readUserSettings() {
-    std::map<std::string, std::string> out;
-    std::ifstream in(gUserSettingsPath);
-    for (std::string line; std::getline(in, line);) {
-        const size_t q1 = line.find('"');
-        const size_t q2 = (q1 == std::string::npos) ? q1 : line.find('"', q1 + 1);
-        const size_t colon = (q2 == std::string::npos) ? q2 : line.find(':', q2);
-        if (colon == std::string::npos) continue;
-        std::string value = line.substr(colon + 1);
-        while (!value.empty() && (value.back() == ',' || value.back() == ' ' || value.back() == '\r')) value.pop_back();
-        while (!value.empty() && value.front() == ' ') value.erase(0, 1);
-        out[line.substr(q1 + 1, q2 - q1 - 1)] = value;
-    }
-    return out;
-}
-
-void rememberUserSetting(std::string_view key, std::string_view value) {
-    auto all = readUserSettings();
-    const std::string v(value);
-    const bool raw = v == "true" || v == "false" ||
-                     (!v.empty() && v.find_first_not_of("-.0123456789") == std::string::npos &&
-                      key != "worldSeedOverride");
-    all[std::string(key)] = raw ? v : "\"" + v + "\"";
-    std::ofstream out(gUserSettingsPath, std::ios::trunc);
-    out << "{\n";
-    size_t n = 0;
-    for (const auto& [k, val] : all) {
-        out << "  \"" << k << "\": " << val << (++n < all.size() ? ",\n" : "\n");
-    }
-    out << "}\n";
-}
-
-} // namespace
-
 BedrockLodMod& BedrockLodMod::instance() {
     static BedrockLodMod inst;
     return inst;
 }
 
 BedrockLodMod::BedrockLodMod() = default;
+
+BedrockLodMod::~BedrockLodMod() {
+    stopSeedCrackAsync();
+    stopSaveScan();
+}
 
 bool BedrockLodMod::load() {
 #if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
@@ -212,35 +178,24 @@ bool BedrockLodMod::load() {
 
     const std::string cfgPath = mConfigDir + "/config.json";
     if (!mConfig.loadFromFile(cfgPath)) {
+        mConfig.applyRecommendedPreset();
         mConfig.maxCacheMemoryMB = static_cast<int>(platform::recommendedCacheBudgetMB());
         mConfig.workerThreads    = platform::recommendedWorkerThreads();
         mConfig.saveToFile(cfgPath);
+    } else if (mConfig.version < 5) {
+        // Migrate older v1..v4 configs to the v2.7.0 Recommended Preset while preserving
+        // user seed override and master toggle, and wipe stale .blod cache that may hold
+        // old grey unknown-block pillars from earlier versions.
+        const std::string savedSeed = mConfig.worldSeedOverride;
+        const bool savedEnabled = mConfig.enabled;
+        mConfig.applyRecommendedPreset();
+        mConfig.worldSeedOverride = savedSeed;
+        mConfig.enabled = savedEnabled;
+        mConfig.maxCacheMemoryMB = static_cast<int>(platform::recommendedCacheBudgetMB());
+        mConfig.workerThreads    = platform::recommendedWorkerThreads();
+        mConfig.saveToFile(cfgPath);
+        std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
     }
-    gUserSettingsPath = mDataDir + "/user_settings.json";
-    for (const auto& worlds : candidateMinecraftWorldsDirs(mConfigDir, mDataDir)) {
-        if (std::filesystem::is_directory(worlds, ec)) {
-            gUserSettingsPath =
-                (std::filesystem::path(worlds).parent_path() / "bedrock_lod_settings.json").string();
-            break;
-        }
-    }
-    {
-        const auto user = readUserSettings();
-        if (!user.empty()) {
-            mConfig.loadFromFile(gUserSettingsPath);
-            const auto it = user.find("lodRenderDistanceBlocks");
-            if (it != user.end()) {
-                const int maxD = std::clamp(std::atoi(it->second.c_str()), 128, 3072);
-                mConfig.lodRenderDistanceBlocks = maxD;
-                mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 160, 384);
-                mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 52 / 100);
-                mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 74 / 100);
-                mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 92 / 100);
-            }
-        }
-    }
-    // eglSwapBuffers is unsafe next to RenderDragon/Vulkan; override older config files too.
-    mConfig.enableEglHook = false;
 
     const std::string profilePath = mConfigDir + "/" + mConfig.hookProfilePath;
     bool rewriteProfile = !std::filesystem::exists(profilePath);
@@ -275,7 +230,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.2.3 (MC 1.26.71) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -291,6 +246,7 @@ void BedrockLodMod::refreshWorldSeed(bool forceLog) {
     int32_t genType = 1;
     std::string source = "default(0)";
 
+    std::string sourcePath;
     if (parseSeedString(mConfig.worldSeedOverride, resolvedSeed)) {
         source = "manual override";
     } else {
@@ -299,20 +255,31 @@ void BedrockLodMod::refreshWorldSeed(bool forceLog) {
         if (info.valid) {
             resolvedSeed = info.seed;
             genType = info.generatorType;
+            sourcePath = info.path;
             source = "level.dat (" + (info.levelName.empty() ? "unnamed" : info.levelName) + ")";
         } else if (forceLog) {
             BedrockHooks::instance().appendDiagLog(
-                "[worldgen] No readable level.dat found yet; enter a seed in ModMenu or open a local world (using seed 0).");
+                "[worldgen] No readable level.dat with db/ folder found yet; enter a seed in ModMenu or open a local world (using seed 0).");
         }
     }
 
     mManager->setWorldSeed(resolvedSeed, genType);
     if (forceLog) {
+        const int sx = mHasPlayerPos ? static_cast<int>(std::floor(mLastPlayerPos.x)) : 0;
+        const int sz = mHasPlayerPos ? static_cast<int>(std::floor(mLastPlayerPos.z)) : 0;
+        WorldGenLod probe(resolvedSeed, genType);
+        int sy = 64, biomeId = 0;
+        uint8_t pr = 0, pg = 0, pb = 0;
+        bool frozen = false, forest = false;
+        probe.sampleSurface(sx, sz, sy, biomeId, pr, pg, pb, frozen, forest);
         BedrockHooks::instance().appendDiagLog(
             "[worldgen] Distant Overworld seed=" + std::to_string(resolvedSeed) +
             " generator=" + std::to_string(genType) +
             " source=" + source +
-            " (1.21 Xoroshiro128++ cubiomes; real captured chunks always override)");
+            (sourcePath.empty() ? "" : (" path=" + sourcePath)) +
+            " sampleBiome(" + std::to_string(sx) + "," + std::to_string(sz) + ")=" +
+            WorldGenLod::biomeName(biomeId) + " y=" + std::to_string(sy) +
+            " (MC 26.4 cubiomes; saved & live captured chunks always override)");
     }
 }
 
@@ -364,12 +331,12 @@ bool BedrockLodMod::unload() {
 
 void BedrockLodMod::applyConfigChange(bool rescaleRings) {
     // Keep ring thresholds monotonic whenever Max LOD Distance is dragged in-game.
-    const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 3072);
+    const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 4096);
     mConfig.lodRenderDistanceBlocks = maxD;
     if (rescaleRings) {
-        mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 160, 384);
-        mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 52 / 100);
-        mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 74 / 100);
+        mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 144, 320);
+        mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 54 / 100);
+        mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 76 / 100);
         mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 92 / 100);
     }
     mConfig.biomeBlendRadius = std::clamp(mConfig.biomeBlendRadius, 0, 2);
@@ -406,7 +373,6 @@ void BedrockLodMod::registerModMenu() {
 
     auto onToggleFn = [this](std::string_view, bool enabled) {
         mConfig.enabled = enabled;
-        rememberUserSetting("enabled", enabled ? "true" : "false");
         applyConfigChange(false);
         BedrockHooks::instance().appendDiagLog(
             std::string("[modmenu] enabled -> ") + (enabled ? "true" : "false"));
@@ -414,9 +380,8 @@ void BedrockLodMod::registerModMenu() {
 
     auto onConfigFn = [this](std::string_view, std::string_view key, std::string_view value) {
         bool rescaleRings = false;
-        if (key != "clearLodCache") rememberUserSetting(key, value);
         if (key == "lodRenderDistanceBlocks") {
-            mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 3072);
+            mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 4096);
             rescaleRings = true;
         } else if (key == "maxQuadsPerFrame") {
             mConfig.maxQuadsPerFrame = std::clamp(std::atoi(std::string(value).c_str()), 4000, 80000);
@@ -497,6 +462,21 @@ void BedrockLodMod::registerModMenu() {
             BedrockHooks::resetCapturedHistory();
             BedrockHooks::instance().appendDiagLog("[seedscan] Cleared saved structure/spawner observations");
             return;
+        } else if (key == "applyRecommendedPreset") {
+            const std::string savedSeed = mConfig.worldSeedOverride;
+            const bool savedEnabled = mConfig.enabled;
+            mConfig.applyRecommendedPreset();
+            mConfig.worldSeedOverride = savedSeed;
+            mConfig.enabled = savedEnabled;
+            mConfig.maxCacheMemoryMB = static_cast<int>(platform::recommendedCacheBudgetMB());
+            mConfig.workerThreads    = platform::recommendedWorkerThreads();
+            BedrockHooks::resetCapturedHistory();
+            if (mManager) mManager->resetGeneratedSections();
+            mDemoSeeded = false;
+            applyConfigChange(false);
+            BedrockHooks::instance().appendDiagLog(
+                "[modmenu] Applied v2.7.0 Recommended Preset (512m, 28k quads, verify solid + fill blank, vibrance=1.12)");
+            return;
         } else if (key == "clearLodCache") {
             BedrockHooks::resetCapturedHistory();
             std::error_code ec;
@@ -516,11 +496,12 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.2.3 (MC 1.26.71) seamless stitching, luminous water pass, watertight zero-grain LOD, smooth mobile frame pacing.")
+        .description("v2.7.0 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
+        .config("applyRecommendedPreset", "Apply Recommended Preset", ConfigType::Button, "")
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
-                std::to_string(mConfig.lodRenderDistanceBlocks), "128", "3072")
+                std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
         .config("maxQuadsPerFrame", "Max Quads / Frame", ConfigType::SliderInt,
                 std::to_string(mConfig.maxQuadsPerFrame), "4000", "80000")
         .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
@@ -586,8 +567,9 @@ void BedrockLodMod::registerModMenu() {
         ok = fb.description("Distant Overworld LOD settings")
                .defaultEnabled(mConfig.enabled)
                .hideInHudEditor(true)
+               .config("applyRecommendedPreset", "Apply Recommended Preset", ConfigType::Button, "")
                .config("lodRenderDistanceBlocks", "Max LOD Distance", ConfigType::SliderInt,
-                       std::to_string(mConfig.lodRenderDistanceBlocks), "128", "3072")
+                       std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
                .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
                        mConfig.enableDistantWorldGen ? "true" : "false")
                .config("strictChunkSolidCheck", "Verify Solid Chunks", ConfigType::Toggle,
@@ -639,9 +621,12 @@ void BedrockLodMod::onCapturedSection(std::shared_ptr<LodSectionData> section) {
 
 // Fills explored terrain from the world's save files on a background thread.
 void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
-    if (mSaveRunning.load() || mCurrentDimensionId != 0 || nowMs - mLastSaveScanMs < 30000.0) return;
-    const double dx = cameraPos.x - mLastSaveScanPos.x, dz = cameraPos.z - mLastSaveScanPos.z;
-    if (mLastSaveScanMs > 0.0 && dx * dx + dz * dz < 96.0 * 96.0) return;
+    if (mSaveRunning.load() || mCurrentDimensionId != 0) return;
+    if (mLastSaveScanMs > 0.0) {
+        if (nowMs - mLastSaveScanMs < 60000.0) return;
+        const double dx = cameraPos.x - mLastSaveScanPos.x, dz = cameraPos.z - mLastSaveScanPos.z;
+        if (dx * dx + dz * dz < 192.0 * 192.0) return;
+    }
     stopSaveScan();
     mLastSaveScanMs = nowMs;
     mLastSaveScanPos = cameraPos;
@@ -660,7 +645,11 @@ void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
                     if (mManager->hasRealSection(section->pos)) return;  // live capture wins
                     mManager->submitSourceSection(std::move(section));
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                }, mSaveCancel);
+                },
+                mSaveCancel,
+                [this](int x, int z) {
+                    return mManager && mManager->hasRealSection({LodLevel::Lod0, x, z});
+                });
             BedrockHooks::instance().appendDiagLog("[save] loaded " + std::to_string(n) + " explored chunks from the world");
         }
         mSaveRunning.store(false);
@@ -818,11 +807,13 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     if (now - mLastWorldUpdateMs >= 120.0) {
         mLastWorldUpdateMs = now;
         mManager->update(ctx.view.cameraPos, ctx.view.vanillaRenderDistance, frameMs);
+        mRenderer->pruneFarSections(ctx.view.cameraPos,
+                                    static_cast<float>(mConfig.lodRenderDistanceBlocks) + 96.0f);
     }
 
     const size_t baseUploads = static_cast<size_t>(std::max(1, mConfig.maxUploadsPerFrame));
     const size_t burstUploads = (mRenderer->uploadedSectionCount() < 160)
-        ? std::max(baseUploads, static_cast<size_t>(26))
+        ? std::max(baseUploads, static_cast<size_t>(16))
         : baseUploads;
     auto pending = mManager->drainCompletedMeshes(burstUploads);
     if (!pending.empty()) {
@@ -846,6 +837,8 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     if (now - mLastDiagDumpMs >= 5000.0) {
         mLastDiagDumpMs = now;
         const auto mstats = mManager->snapshotStats();
+        const auto cstats = BedrockHooks::chunkMaskStats();
+        const auto hstatus = BedrockHooks::instance().status();
         std::ostringstream os;
         os << "[render] cam=(" << static_cast<int>(ctx.view.cameraPos.x) << ","
            << static_cast<int>(ctx.view.cameraPos.y) << ","
@@ -858,7 +851,20 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
            << " visOpaque=" << stats.visibleOpaqueSections
            << " opaqueTris=" << stats.submittedOpaqueTriangles
            << " waterTris=" << stats.submittedWaterTriangles
-           << " draws=" << stats.drawCalls;
+           << " draws=" << stats.drawCalls
+           << " | [chunks] masked=" << cstats.loadedMasked
+           << " verified=" << cstats.verifiedChunks
+           << " scanR=" << cstats.scanRadiusChunks
+           << " emptySkipped=" << cstats.emptyChunksSkipped
+           << " decoded=" << cstats.decodedNameCount
+           << " unreadNames=" << cstats.unreadableNameCount
+           << " airHint=" << (cstats.airHintReady ? 1 : 0)
+           << " ptrFallback=" << (cstats.pointerFallbackActive ? 1 : 0)
+           << " wgMode=" << hstatus.worldgenHookMode
+           << " wgHook=" << (hstatus.worldgenHooked ? 1 : 0)
+           << " wgCalls=" << cstats.worldgenHookCalls
+           << " csHook=" << (hstatus.chunkSourceHooked ? 1 : 0)
+           << " sample=\"" << (cstats.sampleBlockName.empty() ? "none" : cstats.sampleBlockName) << "\"";
         BedrockHooks::instance().appendDiagLog(os.str());
     }
 }

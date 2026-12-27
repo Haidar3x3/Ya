@@ -137,6 +137,7 @@ inline int neighborSurfaceY(
 
 void buildLayer(
     const std::array<TopCell, kSectionCells * kSectionCells>& grid,
+    const std::array<uint8_t, kSectionCells * kSectionCells>* skipTopMask,
     const NeighborSections& neighbors,
     LodLevel level,
     bool isWater,
@@ -149,27 +150,30 @@ void buildLayer(
 {
     const int step = blockStepForLevel(level);
     std::array<bool, kSectionCells * kSectionCells> visited{};
+    auto isTopSkipped = [&](int idx) noexcept -> bool {
+        return skipTopMask != nullptr && (*skipTopMask)[idx] != 0;
+    };
 
     // 1. Top faces (+Y) with optional 2D greedy quad merging.
     for (int z = 0; z < kSectionCells; ++z) {
         for (int x = 0; x < kSectionCells; ++x) {
             const int idx = x * kSectionCells + z;
             const TopCell& cell = grid[idx];
-            if (!cell.valid || visited[idx]) continue;
+            if (!cell.valid || visited[idx] || isTopSkipped(idx)) continue;
 
             int w = 1;
             int h = 1;
             if (opts.enableGreedyMeshing) {
                 while (x + w < kSectionCells) {
                     const int nIdx = (x + w) * kSectionCells + z;
-                    if (visited[nIdx] || !cell.mergeableWith(grid[nIdx])) break;
+                    if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx])) break;
                     ++w;
                 }
                 bool canGrow = true;
                 while (z + h < kSectionCells && canGrow) {
                     for (int dx = 0; dx < w; ++dx) {
                         const int nIdx = (x + dx) * kSectionCells + (z + h);
-                        if (visited[nIdx] || !cell.mergeableWith(grid[nIdx])) {
+                        if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx])) {
                             canGrow = false;
                             break;
                         }
@@ -197,8 +201,8 @@ void buildLayer(
                 makeVert(x1, y, z1, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light, cell.ao, level),
                 makeVert(x1, y, z0, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light, cell.ao, level));
 
-            if (foliageMode && cell.minY > kMinWorldY) {
-                // Shaded tree crown underside so tall canopies look volumetric from valleys.
+            if (foliageMode && level == LodLevel::Lod0 && cell.minY > kMinWorldY) {
+                // Shaded tree crown underside at LOD0 only so distant hills avoid floating dark slabs.
                 const uint8_t dr = static_cast<uint8_t>((static_cast<int>(cell.r) * 72) / 100);
                 const uint8_t dg = static_cast<uint8_t>((static_cast<int>(cell.g) * 72) / 100);
                 const uint8_t db = static_cast<uint8_t>((static_cast<int>(cell.b) * 74) / 100);
@@ -223,12 +227,20 @@ void buildLayer(
 
     // 2. Vertical side faces (exposed cliffs/steps + perimeter skirts) with optional 1D greedy merging.
     const int minCaveY = opts.enableCaveCulling ? opts.caveCullingHeight : kMinWorldY;
-    const int cappedSkirtDrop = std::min(opts.skirtDepthBlocks + static_cast<int>(level) * 2, 16);
+    const int cappedSkirtDrop = std::min(std::max(1, opts.skirtDepthBlocks), 6);
 
-    auto computeSideColor = [&](const TopCell& cell, int yTop, int dropBlocks,
+    auto computeSideColor = [&](const TopCell& cell, int yTop, int dropBlocks, bool isSkirt,
                                 uint8_t& sr, uint8_t& sg, uint8_t& sb) noexcept {
         sr = cell.r; sg = cell.g; sb = cell.b;
         if (isWater) return;
+        if (isSkirt) {
+            // Keep perimeter skirts color-matched to their top surface so exposed ring borders
+            // never turn into dark grey/black wireframe outlines.
+            sr = static_cast<uint8_t>((static_cast<int>(cell.r) * 94) / 100);
+            sg = static_cast<uint8_t>((static_cast<int>(cell.g) * 94) / 100);
+            sb = static_cast<uint8_t>((static_cast<int>(cell.b) * 94) / 100);
+            return;
+        }
 
         const bool flagGrass   = (cell.flags & kDataFlagGrassSide) != 0;
         const bool flagFoliage = foliageMode || (cell.flags & kDataFlagFoliage) != 0;
@@ -250,10 +262,15 @@ void buildLayer(
         const int strata = ((std::abs(yTop) / 6) & 1) ? 5 : -5;
 
         if (isGreen) {
-            if (dropBlocks >= 3) {
+            if (dropBlocks >= 6) {
                 sr = static_cast<uint8_t>(std::clamp(124 + strata, 96, 152));
                 sg = static_cast<uint8_t>(std::clamp(126 + strata, 98, 154));
                 sb = static_cast<uint8_t>(std::clamp(128 + strata, 100, 156));
+            } else if (dropBlocks >= 4) {
+                // Warm dirt-to-slate blend on mid-height ledges (avoids grey slab bands near hills).
+                sr = static_cast<uint8_t>(std::clamp(126 + strata, 98, 148));
+                sg = static_cast<uint8_t>(std::clamp(108 + strata, 84, 132));
+                sb = static_cast<uint8_t>(std::clamp(92 + strata, 72, 118));
             } else if (dropBlocks == 1) {
                 // Lush grass-over-turf overhang collar (mirrors Minecraft grass block side top).
                 sr = static_cast<uint8_t>((static_cast<int>(cell.r) * 55 + 128 * 45) / 100);
@@ -316,7 +333,7 @@ void buildLayer(
             const int yBot = std::max(static_cast<int>(cell.minY), nTop);
             if (yTop <= yBot) return s;
             uint8_t sr = 0, sg = 0, sb = 0;
-            computeSideColor(cell, yTop, yTop - yBot, sr, sg, sb);
+            computeSideColor(cell, yTop, yTop - yBot, false, sr, sg, sb);
             s.valid = true;
             s.isSkirt = false;
             s.yTop = static_cast<int16_t>(yTop);
@@ -340,7 +357,7 @@ void buildLayer(
         if (yTop <= yBot || (!hasN && !isSkirt && isWater)) return s;
 
         uint8_t sr = 0, sg = 0, sb = 0;
-        computeSideColor(cell, yTop, yTop - yBot, sr, sg, sb);
+        computeSideColor(cell, yTop, yTop - yBot, isSkirt, sr, sg, sb);
         s.valid = true;
         s.isSkirt = isSkirt;
         s.yTop = static_cast<int16_t>(yTop);
@@ -350,7 +367,7 @@ void buildLayer(
         return s;
     };
 
-    // North (-Z) and South (+Z) sweep along X
+    // North (-Z) and South (+Z) sweep along X (cache nextSample to avoid evaluating boundary columns twice)
     for (int z = 0; z < kSectionCells; ++z) {
         const int z0 = z * step;
         const int z1 = (z + 1) * step;
@@ -358,39 +375,49 @@ void buildLayer(
             const bool isNorth = (face == 0);
             const int nz = isNorth ? (z - 1) : (z + 1);
             const bool isBorder = isNorth ? (z == 0) : (z == kSectionCells - 1);
+            SideFaceSample cur = evalFace(0, z, 0, nz, isBorder);
             for (int x = 0; x < kSectionCells; ) {
-                const SideFaceSample s = evalFace(x, z, x, nz, isBorder);
-                if (!s.valid) { ++x; continue; }
+                if (!cur.valid) {
+                    ++x;
+                    if (x < kSectionCells) cur = evalFace(x, z, x, nz, isBorder);
+                    continue;
+                }
                 int run = 1;
+                SideFaceSample next{};
                 if (opts.enableVerticalGreedyMeshing) {
-                    while (x + run < kSectionCells && s.sameAs(evalFace(x + run, z, x + run, nz, isBorder))) {
+                    while (x + run < kSectionCells) {
+                        next = evalFace(x + run, z, x + run, nz, isBorder);
+                        if (!cur.sameAs(next)) break;
                         ++run;
                     }
+                } else if (x + 1 < kSectionCells) {
+                    next = evalFace(x + 1, z, x + 1, nz, isBorder);
                 }
                 const int x0 = x * step;
                 const int x1 = (x + run) * step;
                 if (isNorth) {
                     emitQuad(
                         verts, indices,
-                        makeVert(x1, s.yTop, z0, s.r, s.g, s.b, s.a, FaceDir::North, isWater, s.isSkirt, s.light, 248, level),
-                        makeVert(x1, s.yBot, z0, s.r, s.g, s.b, s.a, FaceDir::North, isWater, s.isSkirt, s.light, 224, level),
-                        makeVert(x0, s.yBot, z0, s.r, s.g, s.b, s.a, FaceDir::North, isWater, s.isSkirt, s.light, 224, level),
-                        makeVert(x0, s.yTop, z0, s.r, s.g, s.b, s.a, FaceDir::North, isWater, s.isSkirt, s.light, 248, level));
+                        makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 248, level),
+                        makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 224, level),
+                        makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 224, level),
+                        makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 248, level));
                 } else {
                     emitQuad(
                         verts, indices,
-                        makeVert(x0, s.yTop, z1, s.r, s.g, s.b, s.a, FaceDir::South, isWater, s.isSkirt, s.light, 248, level),
-                        makeVert(x0, s.yBot, z1, s.r, s.g, s.b, s.a, FaceDir::South, isWater, s.isSkirt, s.light, 224, level),
-                        makeVert(x1, s.yBot, z1, s.r, s.g, s.b, s.a, FaceDir::South, isWater, s.isSkirt, s.light, 224, level),
-                        makeVert(x1, s.yTop, z1, s.r, s.g, s.b, s.a, FaceDir::South, isWater, s.isSkirt, s.light, 248, level));
+                        makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 248, level),
+                        makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 224, level),
+                        makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 224, level),
+                        makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 248, level));
                 }
-                outMin.y = std::min(outMin.y, static_cast<float>(s.yBot));
+                outMin.y = std::min(outMin.y, static_cast<float>(cur.yBot));
                 x += run;
+                cur = next;
             }
         }
     }
 
-    // West (-X) and East (+X) sweep along Z
+    // West (-X) and East (+X) sweep along Z (cache nextSample to avoid evaluating boundary columns twice)
     for (int x = 0; x < kSectionCells; ++x) {
         const int x0 = x * step;
         const int x1 = (x + 1) * step;
@@ -398,34 +425,44 @@ void buildLayer(
             const bool isWest = (face == 0);
             const int nx = isWest ? (x - 1) : (x + 1);
             const bool isBorder = isWest ? (x == 0) : (x == kSectionCells - 1);
+            SideFaceSample cur = evalFace(x, 0, nx, 0, isBorder);
             for (int z = 0; z < kSectionCells; ) {
-                const SideFaceSample s = evalFace(x, z, nx, z, isBorder);
-                if (!s.valid) { ++z; continue; }
+                if (!cur.valid) {
+                    ++z;
+                    if (z < kSectionCells) cur = evalFace(x, z, nx, z, isBorder);
+                    continue;
+                }
                 int run = 1;
+                SideFaceSample next{};
                 if (opts.enableVerticalGreedyMeshing) {
-                    while (z + run < kSectionCells && s.sameAs(evalFace(x, z + run, nx, z + run, isBorder))) {
+                    while (z + run < kSectionCells) {
+                        next = evalFace(x, z + run, nx, z + run, isBorder);
+                        if (!cur.sameAs(next)) break;
                         ++run;
                     }
+                } else if (z + 1 < kSectionCells) {
+                    next = evalFace(x, z + 1, nx, z + 1, isBorder);
                 }
                 const int z0 = z * step;
                 const int z1 = (z + run) * step;
                 if (isWest) {
                     emitQuad(
                         verts, indices,
-                        makeVert(x0, s.yTop, z0, s.r, s.g, s.b, s.a, FaceDir::West, isWater, s.isSkirt, s.light, 244, level),
-                        makeVert(x0, s.yBot, z0, s.r, s.g, s.b, s.a, FaceDir::West, isWater, s.isSkirt, s.light, 220, level),
-                        makeVert(x0, s.yBot, z1, s.r, s.g, s.b, s.a, FaceDir::West, isWater, s.isSkirt, s.light, 220, level),
-                        makeVert(x0, s.yTop, z1, s.r, s.g, s.b, s.a, FaceDir::West, isWater, s.isSkirt, s.light, 244, level));
+                        makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 244, level),
+                        makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 220, level),
+                        makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 220, level),
+                        makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 244, level));
                 } else {
                     emitQuad(
                         verts, indices,
-                        makeVert(x1, s.yTop, z1, s.r, s.g, s.b, s.a, FaceDir::East, isWater, s.isSkirt, s.light, 244, level),
-                        makeVert(x1, s.yBot, z1, s.r, s.g, s.b, s.a, FaceDir::East, isWater, s.isSkirt, s.light, 220, level),
-                        makeVert(x1, s.yBot, z0, s.r, s.g, s.b, s.a, FaceDir::East, isWater, s.isSkirt, s.light, 220, level),
-                        makeVert(x1, s.yTop, z0, s.r, s.g, s.b, s.a, FaceDir::East, isWater, s.isSkirt, s.light, 244, level));
+                        makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 244, level),
+                        makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 220, level),
+                        makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 220, level),
+                        makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 244, level));
                 }
-                outMin.y = std::min(outMin.y, static_cast<float>(s.yBot));
+                outMin.y = std::min(outMin.y, static_cast<float>(cur.yBot));
                 z += run;
+                cur = next;
             }
         }
     }
@@ -551,11 +588,40 @@ LodSectionMesh TerrainSimplifier::buildMesh(
         }
     }
 
+    // Skip invisible opaque seabed top faces that are fully surrounded by water (keeping a
+    // 1-cell shoreline rim AND keeping opaqueGrid.valid=true so border rims never emit bogus
+    // inward dark cliff walls down to minCaveY).
+    std::array<uint8_t, kSectionCells * kSectionCells> skipOpaqueTop{};
+    if (opts.cullSubmergedBeds && opts.enableWaterPass && self.hasWater) {
+        std::array<uint8_t, kSectionCells * kSectionCells> submerged{};
+        for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
+            if (waterGrid[i].valid && opaqueGrid[i].valid && waterGrid[i].maxY > opaqueGrid[i].maxY) {
+                submerged[i] = 1;
+            }
+        }
+        for (int x = 1; x < kSectionCells - 1; ++x) {
+            for (int z = 1; z < kSectionCells - 1; ++z) {
+                const int idx = x * kSectionCells + z;
+                if (!submerged[idx]) continue;
+                if (submerged[(x - 1) * kSectionCells + z] &&
+                    submerged[(x + 1) * kSectionCells + z] &&
+                    submerged[x * kSectionCells + (z - 1)] &&
+                    submerged[x * kSectionCells + (z + 1)]) {
+                    skipOpaqueTop[idx] = 1;
+                }
+            }
+        }
+    }
+
     // Sun-lit directional slope hillshading + self-AO for crisp LLLayerRidge-style depth:
     // flat planes (dhdx==0 && dhdz==0) keep 1.00x albedo so greedy meshing collapses 512 -> 2 tris.
+    // Quantize AO and distant LOD1+ RGB buckets so greedy meshing merges far larger rectangles.
     const int hillStep = std::max(1, blockStepForLevel(self.pos.level));
     const float spanScale = static_cast<float>(2 * hillStep);
-    const uint32_t aoBucket = (static_cast<int>(self.pos.level) <= 1) ? 16u : 32u;
+    const int lvlInt = static_cast<int>(self.pos.level);
+    const uint32_t aoBucket = (lvlInt <= 1) ? 32u : 64u;
+    const int qHill = (lvlInt <= 1) ? 8 : 12;
+    const int qSnap = (lvlInt == 0) ? 0 : ((lvlInt == 1) ? 8 : 12);
     for (int x = 0; x < kSectionCells; ++x) {
         for (int z = 0; z < kSectionCells; ++z) {
             auto& cell = opaqueGrid[x * kSectionCells + z];
@@ -583,31 +649,34 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                 // Map sunDot relative to flat normal (0.78): +/-0.14 luminance & cool sky shadow fill.
                 const float shade = std::clamp(1.0f + (sunDot - 0.78f) * 0.36f, 0.82f, 1.08f);
                 const float blueShadow = (shade < 0.98f) ? ((0.98f - shade) * 14.0f) : 0.0f;
-                const int qHill = (static_cast<int>(self.pos.level) <= 1) ? 4 : 8;
                 auto quant = [&](int v) -> uint8_t {
                     return static_cast<uint8_t>((std::clamp(v, 0, 255) / qHill) * qHill);
                 };
                 cell.r = quant(static_cast<int>(std::lround(cell.r * shade)));
                 cell.g = quant(static_cast<int>(std::lround(cell.g * shade)));
                 cell.b = quant(static_cast<int>(std::lround(cell.b * shade + blueShadow)));
+            } else if (qSnap > 0) {
+                cell.r = static_cast<uint8_t>((cell.r / qSnap) * qSnap);
+                cell.g = static_cast<uint8_t>((cell.g / qSnap) * qSnap);
+                cell.b = static_cast<uint8_t>((cell.b / qSnap) * qSnap);
             }
         }
     }
 
-    mesh.opaqueVertices.reserve(512);
-    mesh.opaqueIndices.reserve(768);
-    buildLayer(opaqueGrid, neighbors, self.pos.level, false, false, opts,
+    mesh.opaqueVertices.reserve(256);
+    mesh.opaqueIndices.reserve(384);
+    buildLayer(opaqueGrid, &skipOpaqueTop, neighbors, self.pos.level, false, false, opts,
                mesh.opaqueVertices, mesh.opaqueIndices, mesh.localMin, mesh.localMax);
 
     if (hasFoliageLayer) {
-        buildLayer(foliageGrid, neighbors, self.pos.level, false, true, opts,
+        buildLayer(foliageGrid, nullptr, neighbors, self.pos.level, false, true, opts,
                    mesh.opaqueVertices, mesh.opaqueIndices, mesh.localMin, mesh.localMax);
     }
 
     if (opts.enableWaterPass && self.hasWater) {
         mesh.waterVertices.reserve(128);
         mesh.waterIndices.reserve(192);
-        buildLayer(waterGrid, neighbors, self.pos.level, true, false, opts,
+        buildLayer(waterGrid, nullptr, neighbors, self.pos.level, true, false, opts,
                    mesh.waterVertices, mesh.waterIndices, mesh.localMin, mesh.localMax);
     }
 

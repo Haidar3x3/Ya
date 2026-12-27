@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -15,7 +16,7 @@ namespace bedrock_lod {
 namespace {
 
 constexpr int    kPrimitiveQuadList = 1; // Verified mce::PrimitiveMode::QuadList in RenderDragon
-constexpr size_t kMaxQuadsPerBatch  = 4096; // 16,384 verts per flush (safe for mobile Tessellator buffers)
+constexpr size_t kMaxQuadsPerBatch  = 2048; // 8,192 verts per flush (well under signed 16-bit index limit)
 constexpr size_t kRenderMeshDataSz  = 0x58; // Verified OverlayMesh::RenderMeshDataSize
 
 // Verified RenderDragon ScreenContext / ShaderColor offsets (QYCottage/BedrockTools 2026-12-18)
@@ -294,8 +295,19 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
     bool isWater,
     float skyBrightness,
     float skirtInsetBlocks,
-    float waterLevelInset)
+    float waterLevelInset,
+    int worldMinX,
+    int worldMinZ)
 {
+    auto texNoise = [](int wx, int wy, int wz) noexcept -> float {
+        uint32_t h = (static_cast<uint32_t>(wx) * 374761393u)
+                   ^ (static_cast<uint32_t>(wy) * 2246822519u)
+                   ^ (static_cast<uint32_t>(wz) * 668265263u);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= (h >> 16);
+        return (static_cast<float>(h & 0xFFu) / 255.0f) * 2.0f - 1.0f;
+    };
+
     std::vector<TessQuad> quads;
     if (verts.size() % 4 == 0 && indices.size() == (verts.size() / 4) * 6) {
         quads.reserve(verts.size() / 4);
@@ -324,7 +336,7 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             const float lightCurve = 0.24f + 0.76f * std::pow(0.82f, 15.0f * (1.0f - level));
             const float ao = 0.58f + 0.42f * (static_cast<float>(v0.ao) / 255.0f);
             // Slightly dim skirts so any edge overlap recedes cleanly behind primary terrain.
-            const float skirtDim = isSkirt ? 0.88f : 1.0f;
+            const float skirtDim = isSkirt ? 0.94f : 1.0f;
             const float mul = shade * lightCurve * ao * skirtDim;
 
             TessQuad q;
@@ -363,11 +375,27 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             q.b = std::clamp((static_cast<float>(v0.b) / 255.0f) * mul, 0.0f, 1.0f);
             // RenderDragon SelectionBoxMaterial (0x1090) is opaque; keep alpha 1.0f.
             q.a = 1.0f;
+            {
+                const int wxKey = static_cast<int>(std::floor(worldMinX + q.center.x));
+                const int wyKey = static_cast<int>(std::floor(q.center.y));
+                const int wzKey = static_cast<int>(std::floor(worldMinZ + q.center.z));
+                const float fine  = texNoise(wxKey >> 1, wyKey, wzKey >> 1);
+                const float patch = texNoise(wxKey >> 3, wyKey >> 2, wzKey >> 3);
+                const float amp = isWater ? 0.022f : ((faceDir == 1) ? 0.036f : 0.032f);
+                q.texMul = std::clamp(1.0f + fine * amp + patch * 0.014f, 0.94f, 1.035f);
+            }
             q.flags = v0.flagsAndNormal;
             q.faceDir = faceDir;
             q.isWater = isWater;
             quads.push_back(q);
         }
+        // Pre-sort once at upload time: skirts before vertical walls, vertical walls before tops.
+        // Eliminates the expensive per-frame 48k-quad std::sort on the render thread.
+        std::stable_sort(quads.begin(), quads.end(), [](const TessQuad& a, const TessQuad& b) noexcept {
+            const int pa = ((a.flags & kVertSkirtBit) != 0) ? 0 : (a.faceDir != 1 ? 1 : 2);
+            const int pb = ((b.flags & kVertSkirtBit) != 0) ? 0 : (b.faceDir != 1 ? 1 : 2);
+            return pa < pb;
+        });
     }
     return quads;
 }
@@ -378,32 +406,58 @@ float LodRenderer::computeFogFactor(float dist, float fogStart, float fogEnd) no
     return t * t * (3.0f - 2.0f * t);
 }
 
+namespace {
+inline int32_t floorDiv2Coord(int32_t v) noexcept {
+    return (v >= 0) ? (v / 2) : ((v - 1) / 2);
+}
+} // namespace
+
+bool LodRenderer::isAreaCoveredByFiner(const SectionPos& area) const noexcept {
+    if (area.level == LodLevel::Lod0) {
+        return mGpuSections.find(area) != mGpuSections.end();
+    }
+    const auto childLvl = static_cast<LodLevel>(static_cast<int>(area.level) - 1);
+    const int32_t cx = area.x * 2;
+    const int32_t cz = area.z * 2;
+    for (int ox = 0; ox < 2; ++ox) {
+        for (int oz = 0; oz < 2; ++oz) {
+            const SectionPos child{childLvl, cx + ox, cz + oz};
+            if (mGpuSections.find(child) != mGpuSections.end()) {
+                continue;
+            }
+            if (childLvl == LodLevel::Lod0 || !isAreaCoveredByFiner(child)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void LodRenderer::evictOverlappingSections(const SectionPos& pos) {
     const int32_t pMinX = pos.worldMinX();
     const int32_t pMaxX = pMinX + sectionSpanBlocks(pos.level);
     const int32_t pMinZ = pos.worldMinZ();
     const int32_t pMaxZ = pMinZ + sectionSpanBlocks(pos.level);
 
-    // 1. Always remove any overlapping ancestor (at most 4 lookups).
-    auto floorDiv2 = [](int32_t v) noexcept -> int32_t {
-        return (v >= 0) ? (v / 2) : ((v - 1) / 2);
-    };
+    // 1. Only evict an overlapping coarser ancestor once ALL 4 of its quadrants are covered
+    // by finer uploaded sections (prevents 3 empty holes when 1/4 LOD0 child uploads first).
     SectionPos anc = pos;
     while (static_cast<int>(anc.level) + 1 < kMaxLodLevels) {
         anc = {
             static_cast<LodLevel>(static_cast<int>(anc.level) + 1),
-            floorDiv2(anc.x),
-            floorDiv2(anc.z)
+            floorDiv2Coord(anc.x),
+            floorDiv2Coord(anc.z)
         };
         auto it = mGpuSections.find(anc);
-        if (it != mGpuSections.end()) {
+        if (it != mGpuSections.end() && isAreaCoveredByFiner(anc)) {
             destroyGpuBuffer(it->second.opaque);
             destroyGpuBuffer(it->second.water);
             mGpuSections.erase(it);
         }
     }
 
-    // 2. If inserting a coarser level (LOD1..LOD4), remove any overlapping finer descendants.
+    // 2. If inserting a coarser level (LOD1..LOD4), atomically remove all finer descendants
+    // now that the parent replacement mesh is ready in mGpuSections.
     if (pos.level != LodLevel::Lod0) {
         for (auto it = mGpuSections.begin(); it != mGpuSections.end(); ) {
             const SectionPos& other = it->first;
@@ -436,7 +490,6 @@ size_t LodRenderer::cacheMeshesForTessellator(
             removeSection(mesh->pos);
             continue;
         }
-        evictOverlappingSections(mesh->pos);
         GpuSection& sec = mGpuSections[mesh->pos];
         sec.pos = mesh->pos;
         sec.worldOrigin = {
@@ -446,8 +499,12 @@ size_t LodRenderer::cacheMeshesForTessellator(
         };
         sec.localMin = mesh->localMin;
         sec.localMax = mesh->localMax;
-        sec.opaqueQuads = buildTessQuads(mesh->opaqueVertices, mesh->opaqueIndices, false, 1.0f, skirtInsetBlocks, waterLevelInset);
-        sec.waterQuads  = buildTessQuads(mesh->waterVertices,  mesh->waterIndices,  true,  1.0f, skirtInsetBlocks, waterLevelInset);
+        const int baseWX = mesh->pos.worldMinX();
+        const int baseWZ = mesh->pos.worldMinZ();
+        sec.opaqueQuads = buildTessQuads(mesh->opaqueVertices, mesh->opaqueIndices, false, 1.0f, skirtInsetBlocks, waterLevelInset, baseWX, baseWZ);
+        sec.waterQuads  = buildTessQuads(mesh->waterVertices,  mesh->waterIndices,  true,  1.0f, skirtInsetBlocks, waterLevelInset, baseWX, baseWZ);
+        evictOverlappingSections(mesh->pos);
+        mSectionsDirty = true;
     }
     return count;
 }
@@ -464,7 +521,6 @@ size_t LodRenderer::uploadPending(
             removeSection(mesh->pos);
             continue;
         }
-        evictOverlappingSections(mesh->pos);
         GpuSection& sec = mGpuSections[mesh->pos];
         sec.pos = mesh->pos;
         sec.worldOrigin = {
@@ -474,12 +530,16 @@ size_t LodRenderer::uploadPending(
         };
         sec.localMin = mesh->localMin;
         sec.localMax = mesh->localMax;
-        sec.opaqueQuads = buildTessQuads(mesh->opaqueVertices, mesh->opaqueIndices, false, 1.0f, skirtInsetBlocks, waterLevelInset);
-        sec.waterQuads  = buildTessQuads(mesh->waterVertices,  mesh->waterIndices,  true,  1.0f, skirtInsetBlocks, waterLevelInset);
+        const int baseWX = mesh->pos.worldMinX();
+        const int baseWZ = mesh->pos.worldMinZ();
+        sec.opaqueQuads = buildTessQuads(mesh->opaqueVertices, mesh->opaqueIndices, false, 1.0f, skirtInsetBlocks, waterLevelInset, baseWX, baseWZ);
+        sec.waterQuads  = buildTessQuads(mesh->waterVertices,  mesh->waterIndices,  true,  1.0f, skirtInsetBlocks, waterLevelInset, baseWX, baseWZ);
         if (mInitialized) {
             uploadBufferPair(sec.opaque, mesh->opaqueVertices, mesh->opaqueIndices);
             uploadBufferPair(sec.water,  mesh->waterVertices,  mesh->waterIndices);
         }
+        evictOverlappingSections(mesh->pos);
+        mSectionsDirty = true;
     }
     return count;
 }
@@ -490,6 +550,30 @@ void LodRenderer::removeSection(const SectionPos& pos) {
         destroyGpuBuffer(it->second.opaque);
         destroyGpuBuffer(it->second.water);
         mGpuSections.erase(it);
+        mSectionsDirty = true;
+    }
+}
+
+void LodRenderer::pruneFarSections(const Vec3d& cameraPos, float maxRadiusBlocks) {
+    if (maxRadiusBlocks <= 0.0f) return;
+    const double maxR = static_cast<double>(maxRadiusBlocks);
+    for (auto it = mGpuSections.begin(); it != mGpuSections.end(); ) {
+        const SectionPos& sp = it->first;
+        const double span = static_cast<double>(sectionSpanBlocks(sp.level));
+        const double minX = static_cast<double>(sp.worldMinX());
+        const double minZ = static_cast<double>(sp.worldMinZ());
+        const double cx = std::clamp(cameraPos.x, minX, minX + span);
+        const double cz = std::clamp(cameraPos.z, minZ, minZ + span);
+        const double dx = cx - cameraPos.x;
+        const double dz = cz - cameraPos.z;
+        if (dx * dx + dz * dz > maxR * maxR) {
+            destroyGpuBuffer(it->second.opaque);
+            destroyGpuBuffer(it->second.water);
+            it = mGpuSections.erase(it);
+            mSectionsDirty = true;
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -499,6 +583,8 @@ void LodRenderer::clearSections() {
         destroyGpuBuffer(sec.water);
     }
     mGpuSections.clear();
+    mPartialAncestors.clear();
+    mSectionsDirty = false;
 }
 
 void LodRenderer::renderViaTessellator(
@@ -516,40 +602,61 @@ void LodRenderer::renderViaTessellator(
         return;
     }
 
-    struct DrawSection {
-        const GpuSection* sec;
-        Vec3f relOrigin;
-        float dist;
-        bool  needsChunkMask;
-        bool  isLoadedOverlay;
-    };
+    // Rebuild partial ancestor set only when sections change (instead of every frame).
+    if (mSectionsDirty) {
+        mPartialAncestors.clear();
+        for (const auto& [pos, sec] : mGpuSections) {
+            (void)sec;
+            SectionPos anc = pos;
+            while (static_cast<int>(anc.level) + 1 < kMaxLodLevels) {
+                anc = {
+                    static_cast<LodLevel>(static_cast<int>(anc.level) + 1),
+                    floorDiv2Coord(anc.x),
+                    floorDiv2Coord(anc.z)
+                };
+                if (mGpuSections.find(anc) != mGpuSections.end()) {
+                    mPartialAncestors.insert(anc);
+                }
+            }
+        }
+        mSectionsDirty = false;
+    }
 
-    std::vector<DrawSection> opaqueSections;
-    std::vector<DrawSection> waterSections;
-    opaqueSections.reserve(mGpuSections.size());
-    waterSections.reserve(mGpuSections.size() / 2);
+    auto& opaqueSections = mOpaqueSections;
+    auto& waterSections  = mWaterSections;
+    opaqueSections.clear();
+    waterSections.clear();
 
-    const float nearClip  = std::max(0.0f, view.vanillaRenderDistance * config.fadeStartRatio);
+    const bool hasVerifiedGrid = (loadedGrid && loadedGrid->valid);
+    const bool hasRawGrid      = (loadedGrid && loadedGrid->hasRaw);
+    const bool useGrid         = hasVerifiedGrid;
+    const bool hasAnyMask      = hasVerifiedGrid;
+    const bool fillBlank       = config.fillBlankLoadedChunks;
+    const float nearClip  = (!fillBlank && !hasAnyMask)
+        ? std::max(48.0f, view.vanillaRenderDistance * config.fadeStartRatio)
+        : std::max(0.0f, view.vanillaRenderDistance * config.fadeStartRatio);
     const float nearClip2 = nearClip * nearClip;
     const float farClip   = static_cast<float>(config.lodRenderDistanceBlocks) + 64.0f;
     const float farClip2  = farClip * farClip;
-    const bool useGrid    = (loadedGrid && loadedGrid->valid);
-    const bool hasAnyMask = useGrid || (isChunkLoaded != nullptr);
-    const bool fillBlank  = config.fillBlankLoadedChunks;
+    const float fogStart  = config.enableFogHandover ? view.fogStart : 1e6f;
+    const float fogEnd    = config.enableFogHandover ? view.fogEnd   : 2e6f;
+    const float fogStart2 = (fogStart < 1e5f) ? (fogStart * fogStart) : 1e12f;
 
-    // Wide horizontal FOV frustum cone culling (~98.6-degree half-angle + section radius)
+    // Wide horizontal FOV frustum cone culling (~110-degree half-angle + section radius)
     // so tablets, ultrawides, and quick camera turns never drop visible side chunks.
     const bool cullFov = view.hasCameraForward && (std::fabs(view.cameraHorizWeight) > 0.35f);
-    constexpr float kFovCosMargin = -0.15f;
+    constexpr float kFovCosMargin = -0.35f;
 
     uint64_t culled = 0;
 
     for (const auto& [pos, sec] : mGpuSections) {
-        bool isLoadedChunk = false;
+        // Verified-solid real chunks MUST always hide LOD0, even when fillBlankLoadedChunks=true.
+        // Only raw/unverified (blank or still-settling) chunks may draw a depth-biased LOD0 overlay.
+        bool isVerifiedLoaded = false;
         if (pos.level == LodLevel::Lod0) {
-            if (useGrid) isLoadedChunk = loadedGrid->contains(pos.x, pos.z);
-            else if (isChunkLoaded) isLoadedChunk = isChunkLoaded(pos.x, pos.z);
-            if (isLoadedChunk && !fillBlank) {
+            if (useGrid) isVerifiedLoaded = loadedGrid->contains(pos.x, pos.z);
+            else if (isChunkLoaded) isVerifiedLoaded = isChunkLoaded(pos.x, pos.z);
+            if (isVerifiedLoaded) {
                 ++culled;
                 continue;
             }
@@ -573,13 +680,6 @@ void LodRenderer::renderViaTessellator(
         const float dist = std::sqrt(d2);
         const float halfDiag = span * 0.72f;
 
-        // Cave/house interior safety: skip drawing a surface cap overhead when camera is below terrain surface.
-        if (fillBlank && isLoadedChunk && dist <= 20.0f &&
-            view.cameraPos.y < static_cast<double>(sec.localMax.y) - 2.5) {
-            ++culled;
-            continue;
-        }
-
         // Horizontal FOV cone cull: skips ~45-55% of sections strictly behind camera.
         if (cullFov && dist > span * 1.4f) {
             const float dotFwd = cx * view.cameraForward.x + cz * view.cameraForward.z;
@@ -594,6 +694,9 @@ void LodRenderer::renderViaTessellator(
             continue;
         }
 
+        // Coarse LOD1..LOD4 sections must ALWAYS mask out verified-solid vanilla chunks so large coarse
+        // cells never overlap near vanilla terrain, even when fillBlankLoadedChunks is toggled on.
+        const bool allowBlankOverlayForSec = fillBlank && (pos.level == LodLevel::Lod0);
         bool needsMask = false;
         bool isLoadedOverlay = false;
         if (useGrid) {
@@ -604,25 +707,39 @@ void LodRenderer::renderViaTessellator(
             const int32_t spanChunks = std::max(1, sectionSpanBlocks(pos.level) >> 4);
             const bool overlapsLoaded = loadedGrid->intersectsChunkRange(minCX, minCX + spanChunks - 1,
                                                                          minCZ, minCZ + spanChunks - 1);
-            if (fillBlank) {
-                isLoadedOverlay = isLoadedChunk || overlapsLoaded;
+            if (allowBlankOverlayForSec) {
+                isLoadedOverlay = hasRawGrid && loadedGrid->isRawLoaded(pos.x, pos.z);
             } else {
                 needsMask = overlapsLoaded;
             }
+        } else if (hasRawGrid && allowBlankOverlayForSec) {
+            isLoadedOverlay = loadedGrid->isRawLoaded(pos.x, pos.z);
         } else if (isChunkLoaded) {
             const bool nearVanilla = (dist - halfDiag <= view.vanillaRenderDistance + 64.0f);
-            if (fillBlank) {
-                isLoadedOverlay = isLoadedChunk || nearVanilla;
+            if (allowBlankOverlayForSec) {
+                isLoadedOverlay = nearVanilla;
             } else {
                 needsMask = nearVanilla;
             }
+        } else if (allowBlankOverlayForSec && !hasVerifiedGrid && !hasRawGrid) {
+            isLoadedOverlay = (dist - halfDiag <= view.vanillaRenderDistance + 64.0f);
         }
 
+        // Cave/house interior safety: skip drawing an unverified surface cap overhead when camera is below terrain surface.
+        if (fillBlank && isLoadedOverlay && dist <= 20.0f &&
+            view.cameraPos.y < static_cast<double>(sec.localMax.y) - 2.5) {
+            ++culled;
+            continue;
+        }
+
+        const bool needsFinerMask = (pos.level != LodLevel::Lod0) &&
+                                    (mPartialAncestors.find(pos) != mPartialAncestors.end());
+
         if (!sec.opaqueQuads.empty()) {
-            opaqueSections.push_back({&sec, relOrigin, dist, needsMask, isLoadedOverlay});
+            opaqueSections.push_back({&sec, relOrigin, dist, needsMask, needsFinerMask, isLoadedOverlay});
         }
         if (config.enableWaterPass && !sec.waterQuads.empty()) {
-            waterSections.push_back({&sec, relOrigin, dist, needsMask, isLoadedOverlay});
+            waterSections.push_back({&sec, relOrigin, dist, needsMask, needsFinerMask, isLoadedOverlay});
         }
     }
 
@@ -632,20 +749,77 @@ void LodRenderer::renderViaTessellator(
     std::sort(waterSections.begin(), waterSections.end(),
               [](const DrawSection& a, const DrawSection& b) { return a.dist < b.dist; });
 
-    const size_t totalBudget  = static_cast<size_t>(std::clamp(config.maxQuadsPerFrame, 2000, 80000));
-    const size_t opaqueBudget = config.enableWaterPass ? (totalBudget * 80) / 100 : totalBudget;
-    const size_t waterBudget  = config.enableWaterPass ? std::max<size_t>(totalBudget - opaqueBudget, 400u) : 0u;
+    const size_t totalBudget = static_cast<size_t>(std::clamp(config.maxQuadsPerFrame, 2000, 80000));
+    const size_t waterCap    = config.enableWaterPass
+        ? std::min(totalBudget / 2, std::max<size_t>(400u, (totalBudget * 12) / 100))
+        : 0u;
+
+    auto isChunkCoveredByFiner = [&](int cx, int cz, LodLevel maxParentLvl) noexcept -> bool {
+        int32_t sx = cx;
+        int32_t sz = cz;
+        const int maxLvl = static_cast<int>(maxParentLvl);
+        for (int lvl = 0; lvl < maxLvl; ++lvl) {
+            if (mGpuSections.find({static_cast<LodLevel>(lvl), sx, sz}) != mGpuSections.end()) {
+                return true;
+            }
+            sx = floorDiv2Coord(sx);
+            sz = floorDiv2Coord(sz);
+        }
+        return false;
+    };
 
     auto collectPassQuads = [&](const std::vector<DrawSection>& sections,
                                 size_t quadBudget,
-                                std::vector<QuadDrawItem>& outQueue) {
-        outQueue.clear();
-        for (const auto& ds : sections) {
+                                std::vector<QuadDrawItem>& outQueue,
+                                std::vector<SectionSlice>& outSlices,
+                                bool clearOutput,
+                                size_t* outFirstUnconsumedIdx = nullptr) {
+        if (clearOutput) {
+            outQueue.clear();
+            outSlices.clear();
+        }
+        const bool isWater = (&outQueue == &mWaterDrawQueue);
+        std::array<uint8_t, 256> excludedMask{};
+        size_t secIdx = 0;
+        for (; secIdx < sections.size(); ++secIdx) {
             if (outQueue.size() >= quadBudget) break;
-            const bool isWater = (&outQueue == &mWaterDrawQueue);
+            const auto& ds = sections[secIdx];
+            const size_t sliceStart = outQueue.size();
             const auto& quads = isWater ? ds.sec->waterQuads : ds.sec->opaqueQuads;
             const int baseWX = ds.sec->pos.worldMinX();
             const int baseWZ = ds.sec->pos.worldMinZ();
+            const int baseCX = baseWX >> 4;
+            const int baseCZ = baseWZ >> 4;
+            const int spanChunks = std::clamp(sectionSpanBlocks(ds.sec->pos.level) >> 4, 1, 16);
+            const bool checkAnyMask = ds.needsChunkMask || ds.needsFinerMask;
+
+            if (checkAnyMask) {
+                for (int oz = 0; oz < spanChunks; ++oz) {
+                    const int cz = baseCZ + oz;
+                    for (int ox = 0; ox < spanChunks; ++ox) {
+                        const int cx = baseCX + ox;
+                        uint8_t ex = 0;
+                        if (ds.needsChunkMask) {
+                            if (useGrid) {
+                                if (loadedGrid->contains(cx, cz)) ex = 1;
+                            } else if (isChunkLoaded && isChunkLoaded(cx, cz)) {
+                                ex = 1;
+                            }
+                        }
+                        if (!ex && ds.needsFinerMask && isChunkCoveredByFiner(cx, cz, ds.sec->pos.level)) {
+                            ex = 1;
+                        }
+                        excludedMask[static_cast<size_t>(oz * spanChunks + ox)] = ex;
+                    }
+                }
+            }
+
+            auto isSubChunkExcluded = [&](int cx, int cz) noexcept -> bool {
+                const int ox = cx - baseCX;
+                const int oz = cz - baseCZ;
+                if (ox < 0 || ox >= spanChunks || oz < 0 || oz >= spanChunks) return false;
+                return excludedMask[static_cast<size_t>(oz * spanChunks + ox)] != 0;
+            };
 
             for (const auto& q : quads) {
                 const float qcx = ds.relOrigin.x + q.center.x;
@@ -667,103 +841,146 @@ void LodRenderer::renderViaTessellator(
                 const float horiz2 = qcx * qcx + qcz * qcz;
                 if (horiz2 > farClip2) continue;
 
-                if (ds.needsChunkMask) {
-                    const double loX = static_cast<double>(baseWX) + static_cast<double>(std::min(q.minX + 0.05f, q.center.x));
-                    const double hiX = static_cast<double>(baseWX) + static_cast<double>(std::max(q.maxX - 0.05f, q.center.x));
-                    const double loZ = static_cast<double>(baseWZ) + static_cast<double>(std::min(q.minZ + 0.05f, q.center.z));
-                    const double hiZ = static_cast<double>(baseWZ) + static_cast<double>(std::max(q.maxZ - 0.05f, q.center.z));
-                    const int qMinCX = static_cast<int>(std::floor(loX)) >> 4;
-                    const int qMaxCX = static_cast<int>(std::floor(hiX)) >> 4;
-                    const int qMinCZ = static_cast<int>(std::floor(loZ)) >> 4;
-                    const int qMaxCZ = static_cast<int>(std::floor(hiZ)) >> 4;
+                if (checkAnyMask) {
+                    // Bias vertical wall lookup slightly inward opposite the face normal so walls sitting on
+                    // exact chunk boundaries (x=16 / z=16) map to their owning chunk rather than the neighbor.
+                    float refMinX = q.minX, refMaxX = q.maxX;
+                    float refMinZ = q.minZ, refMaxZ = q.maxZ;
+                    if (q.faceDir == 2) {
+                        refMinX = std::min(q.minX + 0.05f, q.center.x);
+                        refMaxX = std::max(q.maxX - 0.05f, q.center.x);
+                        refMinZ = q.minZ + 0.05f;
+                        refMaxZ = refMinZ;
+                    } else if (q.faceDir == 3) {
+                        refMinX = std::min(q.minX + 0.05f, q.center.x);
+                        refMaxX = std::max(q.maxX - 0.05f, q.center.x);
+                        refMaxZ = q.maxZ - 0.05f;
+                        refMinZ = refMaxZ;
+                    } else if (q.faceDir == 4) {
+                        refMinX = q.minX + 0.05f;
+                        refMaxX = refMinX;
+                        refMinZ = std::min(q.minZ + 0.05f, q.center.z);
+                        refMaxZ = std::max(q.maxZ - 0.05f, q.center.z);
+                    } else if (q.faceDir == 5) {
+                        refMaxX = q.maxX - 0.05f;
+                        refMinX = refMaxX;
+                        refMinZ = std::min(q.minZ + 0.05f, q.center.z);
+                        refMaxZ = std::max(q.maxZ - 0.05f, q.center.z);
+                    } else {
+                        refMinX = std::min(q.minX + 0.05f, q.center.x);
+                        refMaxX = std::max(q.maxX - 0.05f, q.center.x);
+                        refMinZ = std::min(q.minZ + 0.05f, q.center.z);
+                        refMaxZ = std::max(q.maxZ - 0.05f, q.center.z);
+                    }
+
+                    const int qMinCX = static_cast<int>(std::floor(static_cast<double>(baseWX) + static_cast<double>(refMinX))) >> 4;
+                    const int qMaxCX = static_cast<int>(std::floor(static_cast<double>(baseWX) + static_cast<double>(refMaxX))) >> 4;
+                    const int qMinCZ = static_cast<int>(std::floor(static_cast<double>(baseWZ) + static_cast<double>(refMinZ))) >> 4;
+                    const int qMaxCZ = static_cast<int>(std::floor(static_cast<double>(baseWZ) + static_cast<double>(refMaxZ))) >> 4;
                     const bool multiChunk = (qMinCX != qMaxCX) || (qMinCZ != qMaxCZ);
 
-                    if (useGrid) {
-                        if (loadedGrid->anyLoadedInRange(qMinCX, qMaxCX, qMinCZ, qMaxCZ)) {
-                            // Exact chunk-boundary clipping for multi-chunk greedy top quads:
-                            // keeps unloaded sub-chunks rendered instead of leaving blank holes.
-                            if (q.faceDir == 1 && multiChunk) {
-                                for (int cx = qMinCX; cx <= qMaxCX && outQueue.size() < quadBudget; ++cx) {
-                                    for (int cz = qMinCZ; cz <= qMaxCZ && outQueue.size() < quadBudget; ++cz) {
-                                        if (loadedGrid->contains(cx, cz)) continue;
-                                        const float subMinX = std::max(q.minX, static_cast<float>(cx * 16 - baseWX));
-                                        const float subMaxX = std::min(q.maxX, static_cast<float>((cx + 1) * 16 - baseWX));
-                                        const float subMinZ = std::max(q.minZ, static_cast<float>(cz * 16 - baseWZ));
-                                        const float subMaxZ = std::min(q.maxZ, static_cast<float>((cz + 1) * 16 - baseWZ));
-                                        if (subMaxX <= subMinX + 0.05f || subMaxZ <= subMinZ + 0.05f) continue;
-                                        const float scx = ds.relOrigin.x + (subMinX + subMaxX) * 0.5f;
-                                        const float scz = ds.relOrigin.z + (subMinZ + subMaxZ) * 0.5f;
-                                        const float sHoriz2 = scx * scx + scz * scz;
-                                        outQueue.push_back({ds.sec, &q, ds.relOrigin, sHoriz2 + qcy * qcy, std::sqrt(sHoriz2),
-                                                            true, false, subMinX, subMaxX, subMinZ, subMaxZ});
-                                    }
+                    bool anyExcluded = false;
+                    for (int cx = qMinCX; cx <= qMaxCX && !anyExcluded; ++cx) {
+                        for (int cz = qMinCZ; cz <= qMaxCZ; ++cz) {
+                            if (isSubChunkExcluded(cx, cz)) {
+                                anyExcluded = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (anyExcluded) {
+                        // Exact chunk-boundary clipping for BOTH multi-chunk top quads AND greedy
+                        // cliff/skirt walls so uncovered sub-chunks keep their cliffs intact.
+                        if (q.faceDir == 1 && multiChunk) {
+                            for (int cx = qMinCX; cx <= qMaxCX && outQueue.size() < quadBudget; ++cx) {
+                                for (int cz = qMinCZ; cz <= qMaxCZ && outQueue.size() < quadBudget; ++cz) {
+                                    if (isSubChunkExcluded(cx, cz)) continue;
+                                    const float subMinX = std::max(q.minX, static_cast<float>(cx * 16 - baseWX));
+                                    const float subMaxX = std::min(q.maxX, static_cast<float>((cx + 1) * 16 - baseWX));
+                                    const float subMinZ = std::max(q.minZ, static_cast<float>(cz * 16 - baseWZ));
+                                    const float subMaxZ = std::min(q.maxZ, static_cast<float>((cz + 1) * 16 - baseWZ));
+                                    if (subMaxX <= subMinX + 0.05f || subMaxZ <= subMinZ + 0.05f) continue;
+                                    const float scx = ds.relOrigin.x + (subMinX + subMaxX) * 0.5f;
+                                    const float scz = ds.relOrigin.z + (subMinZ + subMaxZ) * 0.5f;
+                                    const float sHoriz2 = scx * scx + scz * scz;
+                                    const float sDist = (sHoriz2 > fogStart2) ? std::sqrt(sHoriz2) : 0.0f;
+                                    outQueue.push_back({ds.sec, &q, ds.relOrigin, sHoriz2 + qcy * qcy, sDist,
+                                                        true, false, subMinX, subMaxX, subMinZ, subMaxZ});
                                 }
                             }
-                            continue;
-                        }
-                    } else if (isChunkLoaded) {
-                        bool overlap = false;
-                        for (int cx = qMinCX; cx <= qMaxCX && !overlap; ++cx) {
-                            for (int cz = qMinCZ; cz <= qMaxCZ; ++cz) {
-                                if (isChunkLoaded(cx, cz)) { overlap = true; break; }
+                        } else if ((q.faceDir == 2 || q.faceDir == 3) && (qMinCX != qMaxCX)) {
+                            const int cz = qMinCZ;
+                            for (int cx = qMinCX; cx <= qMaxCX && outQueue.size() < quadBudget; ++cx) {
+                                if (isSubChunkExcluded(cx, cz)) continue;
+                                const float subMinX = std::max(q.minX, static_cast<float>(cx * 16 - baseWX));
+                                const float subMaxX = std::min(q.maxX, static_cast<float>((cx + 1) * 16 - baseWX));
+                                if (subMaxX <= subMinX + 0.05f) continue;
+                                const float scx = ds.relOrigin.x + (subMinX + subMaxX) * 0.5f;
+                                const float scz = ds.relOrigin.z + q.center.z;
+                                const float sHoriz2 = scx * scx + scz * scz;
+                                const float sDist = (sHoriz2 > fogStart2) ? std::sqrt(sHoriz2) : 0.0f;
+                                outQueue.push_back({ds.sec, &q, ds.relOrigin, sHoriz2 + qcy * qcy, sDist,
+                                                    true, false, subMinX, subMaxX, q.minZ, q.maxZ});
+                            }
+                        } else if ((q.faceDir == 4 || q.faceDir == 5) && (qMinCZ != qMaxCZ)) {
+                            const int cx = qMinCX;
+                            for (int cz = qMinCZ; cz <= qMaxCZ && outQueue.size() < quadBudget; ++cz) {
+                                if (isSubChunkExcluded(cx, cz)) continue;
+                                const float subMinZ = std::max(q.minZ, static_cast<float>(cz * 16 - baseWZ));
+                                const float subMaxZ = std::min(q.maxZ, static_cast<float>((cz + 1) * 16 - baseWZ));
+                                if (subMaxZ <= subMinZ + 0.05f) continue;
+                                const float scx = ds.relOrigin.x + q.center.x;
+                                const float scz = ds.relOrigin.z + (subMinZ + subMaxZ) * 0.5f;
+                                const float sHoriz2 = scx * scx + scz * scz;
+                                const float sDist = (sHoriz2 > fogStart2) ? std::sqrt(sHoriz2) : 0.0f;
+                                outQueue.push_back({ds.sec, &q, ds.relOrigin, sHoriz2 + qcy * qcy, sDist,
+                                                    true, false, q.minX, q.maxX, subMinZ, subMaxZ});
                             }
                         }
-                        if (overlap) {
-                            if (q.faceDir == 1 && multiChunk) {
-                                for (int cx = qMinCX; cx <= qMaxCX && outQueue.size() < quadBudget; ++cx) {
-                                    for (int cz = qMinCZ; cz <= qMaxCZ && outQueue.size() < quadBudget; ++cz) {
-                                        if (isChunkLoaded(cx, cz)) continue;
-                                        const float subMinX = std::max(q.minX, static_cast<float>(cx * 16 - baseWX));
-                                        const float subMaxX = std::min(q.maxX, static_cast<float>((cx + 1) * 16 - baseWX));
-                                        const float subMinZ = std::max(q.minZ, static_cast<float>(cz * 16 - baseWZ));
-                                        const float subMaxZ = std::min(q.maxZ, static_cast<float>((cz + 1) * 16 - baseWZ));
-                                        if (subMaxX <= subMinX + 0.05f || subMaxZ <= subMinZ + 0.05f) continue;
-                                        const float scx = ds.relOrigin.x + (subMinX + subMaxX) * 0.5f;
-                                        const float scz = ds.relOrigin.z + (subMinZ + subMaxZ) * 0.5f;
-                                        const float sHoriz2 = scx * scx + scz * scz;
-                                        outQueue.push_back({ds.sec, &q, ds.relOrigin, sHoriz2 + qcy * qcy, std::sqrt(sHoriz2),
-                                                            true, false, subMinX, subMaxX, subMinZ, subMaxZ});
-                                    }
-                                }
-                            }
-                            continue;
-                        }
+                        continue;
                     }
                 } else if (!fillBlank && !hasAnyMask && horiz2 < nearClip2) {
                     continue;
                 }
 
                 const float dist3Sq = horiz2 + qcy * qcy;
-                outQueue.push_back({ds.sec, &q, ds.relOrigin, dist3Sq, std::sqrt(horiz2), false, ds.isLoadedOverlay});
+                const float qDist = (horiz2 > fogStart2) ? std::sqrt(horiz2) : 0.0f;
+                outQueue.push_back({ds.sec, &q, ds.relOrigin, dist3Sq, qDist, false, ds.isLoadedOverlay});
                 if (outQueue.size() >= quadBudget) break;
             }
+            if (outQueue.size() > sliceStart) {
+                outSlices.push_back({ds.dist, sliceStart, outQueue.size()});
+            }
         }
-        // Sort surviving quads strictly back-to-front (farthest 3D distance first).
-        // Deterministic tie-breaking: skirts draw before verticals, verticals before top faces.
-        auto quadPriority = [](const TessQuad* q) noexcept -> int {
-            if ((q->flags & kVertSkirtBit) != 0) return 0;
-            if (q->faceDir != 1) return 1;
-            return 2;
-        };
-        // Strict weak ordering: lexicographic tuple (quantized dist2 desc, priority asc, dist2 desc).
-        // Avoids undefined behavior / draw-order flickering from epsilon-threshold comparators.
-        std::sort(outQueue.begin(), outQueue.end(),
-                  [&quadPriority](const QuadDrawItem& a, const QuadDrawItem& b) {
-                      const int64_t ba = static_cast<int64_t>(std::floor(a.dist2 * 2.0f));
-                      const int64_t bb = static_cast<int64_t>(std::floor(b.dist2 * 2.0f));
-                      if (ba != bb) return ba > bb;
-                      const int pa = quadPriority(a.quad);
-                      const int pb = quadPriority(b.quad);
-                      if (pa != pb) return pa < pb;
-                      return a.dist2 > b.dist2;
-                  });
+        if (outFirstUnconsumedIdx) {
+            *outFirstUnconsumedIdx = secIdx;
+        }
+        // Sort only the surviving section slices strictly back-to-front (farthest first):
+        // ~100-200 slices instead of 24k-48k individual quads every frame!
+        std::sort(outSlices.begin(), outSlices.end(),
+                  [](const SectionSlice& a, const SectionSlice& b) { return a.dist > b.dist; });
     };
 
-    collectPassQuads(opaqueSections, opaqueBudget, mOpaqueDrawQueue);
+    // 1. Collect water pass first (capped at 12%, min 400) so ALL unused water quads
+    //    are reclaimed back into land instead of letting flat ocean hog the horizon budget.
     if (config.enableWaterPass && !waterSections.empty()) {
-        collectPassQuads(waterSections, waterBudget, mWaterDrawQueue);
+        collectPassQuads(waterSections, waterCap, mWaterDrawQueue, mWaterSlices, true);
     } else {
         mWaterDrawQueue.clear();
+        mWaterSlices.clear();
+    }
+
+    const size_t opaqueBudget = (totalBudget > mWaterDrawQueue.size())
+        ? (totalBudget - mWaterDrawQueue.size())
+        : 0u;
+
+    // 2. Collect opaque land strictly nearest-first so distant LOD2..LOD4 can NEVER form a
+    //    floating disconnected ring while intermediate LOD1 chunks are starved out.
+    mOpaqueDrawQueue.clear();
+    mOpaqueSlices.clear();
+    if (opaqueBudget > 0 && !opaqueSections.empty()) {
+        collectPassQuads(opaqueSections, opaqueBudget, mOpaqueDrawQueue, mOpaqueSlices, false);
     }
 
     if (mOpaqueDrawQueue.empty() && mWaterDrawQueue.empty()) {
@@ -776,15 +993,14 @@ void LodRenderer::renderViaTessellator(
     ScopedShaderColor shaderColor(screenContext);
     if (!shaderColor) return;
 
-    const float fogStart = config.enableFogHandover ? view.fogStart : 1e6f;
-    const float fogEnd   = config.enableFogHandover ? view.fogEnd   : 2e6f;
-
     uint64_t opaqueTris = 0;
     uint64_t waterTris  = 0;
     uint64_t draws      = 0;
 
-    auto emitQueue = [&](const std::vector<QuadDrawItem>& queue, bool isWater) {
-        if (queue.empty()) return;
+    auto emitQueue = [&](const std::vector<QuadDrawItem>& queue,
+                         const std::vector<SectionSlice>& slices,
+                         bool isWater) {
+        if (queue.empty() || slices.empty()) return;
         size_t batchQuads = 0;
         bool batchOpen = false;
 
@@ -809,18 +1025,8 @@ void LodRenderer::renderViaTessellator(
             : std::clamp(view.skyBrightness, 0.34f, 1.0f);
         const float vibrance = std::clamp(config.colorVibrance, 0.80f, 1.40f);
         const bool doMicroTex = config.enableMicroTexture;
-        const size_t passQuadBudget = isWater ? waterBudget : opaqueBudget;
+        const size_t passQuadBudget = queue.size();
         size_t emittedPassQuads = 0;
-
-        // Deterministic fast world-space voxel grain hash for procedural pixel texture.
-        auto texNoise = [](int wx, int wy, int wz) noexcept -> float {
-            uint32_t h = (static_cast<uint32_t>(wx) * 374761393u)
-                       ^ (static_cast<uint32_t>(wy) * 2246822519u)
-                       ^ (static_cast<uint32_t>(wz) * 668265263u);
-            h = (h ^ (h >> 13)) * 1274126177u;
-            h ^= (h >> 16);
-            return (static_cast<float>(h & 0xFFu) / 255.0f) * 2.0f - 1.0f; // [-1, +1]
-        };
 
         auto applyVibranceAndFog = [&](float baseR, float baseG, float baseB, float fogT,
                                        float texMul, float& outR, float& outG, float& outB) noexcept {
@@ -834,97 +1040,62 @@ void LodRenderer::renderViaTessellator(
             rr = std::clamp(lum + (rr - lum) * vibrance, 0.0f, peakCap);
             gg = std::clamp(lum + (gg - lum) * vibrance, 0.0f, peakCap);
             bb = std::clamp(lum + (bb - lum) * vibrance, 0.0f, peakCap);
-            outR = rr * (1.0f - fogT) + view.fogColor.x * fogT;
-            outG = gg * (1.0f - fogT) + view.fogColor.y * fogT;
-            outB = bb * (1.0f - fogT) + view.fogColor.z * fogT;
+            if (fogT > 0.0f) {
+                const float invF = 1.0f - fogT;
+                outR = rr * invF + view.fogColor.x * fogT;
+                outG = gg * invF + view.fogColor.y * fogT;
+                outB = bb * invF + view.fogColor.z * fogT;
+            } else {
+                outR = rr;
+                outG = gg;
+                outB = bb;
+            }
         };
 
-        const bool doNoise = config.enableNoiseTexture && !isWater;
-        const bool doHeightFog = config.enableFogHandover && config.enableHeightFog;
-        const float hazeStart = fogStart * 0.45f;
-        const float hazeInvSpan = 1.0f / std::max(1.0f, fogEnd - hazeStart);
+        for (const auto& slice : slices) {
+            if (emittedPassQuads >= passQuadBudget) break;
+            // Hoist distance-scaled depth bias per section slice (saves 24k clamp/math calls/frame).
+            const float sliceBaseYBias = computeDepthBiasY(config.lodDepthBias, slice.dist, isWater, config.waterLevelInset);
+            const float overlayYBias   = sliceBaseYBias - (isWater ? 0.40f : 0.55f);
 
-        for (const auto& item : queue) {
-            if (emittedPassQuads >= passQuadBudget) {
-                break;
-            }
-            const TessQuad& q = *item.quad;
-            // Keep terrain 100% crisp & saturated until the outer horizon fog handover band.
-            float fogT = std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f);
-            if (doHeightFog) {
-                // Low valleys gather haze, peaks stay crisp.
-                const float hNorm = std::clamp((q.center.y - 56.0f) / 72.0f, 0.0f, 1.0f);
-                const float heightFactor = 1.0f - hNorm * hNorm * (3.0f - 2.0f * hNorm);
-                const float dHaze = std::clamp((item.dist - hazeStart) * hazeInvSpan, 0.0f, 1.0f);
-                fogT = std::max(fogT, heightFactor * dHaze * 0.24f);
-            }
-            // Keep alpha opaque (1.0f) for RenderDragon SelectionBoxMaterial (0x1090).
-            const float ca = 1.0f;
-            const float baseYBias = computeDepthBiasY(config.lodDepthBias, item.dist, isWater, config.waterLevelInset);
-            const float yBias = item.isLoadedOverlay
-                ? (baseYBias - (isWater ? 0.35f : 0.28f))
-                : baseYBias;
-            // Watertight gentle radial bias separates coplanar real chunks without pulling section seams apart.
-            const float rayPushScale = (config.lodDepthBias > 0.0f)
-                ? (item.isLoadedOverlay
-                    ? std::clamp(config.lodDepthBias * 0.024f, 0.0012f, 0.0036f)
-                    : std::clamp(config.lodDepthBias * 0.012f, 0.0006f, 0.0020f))
-                : 0.0f;
-            const float maxPush = item.isLoadedOverlay ? 0.45f : 0.28f;
-            auto emitVert = [&](float lx, float ly, float lz) {
-                const float rx = item.relOrigin.x + lx;
-                const float ry = item.relOrigin.y + ly + yBias;
-                const float rz = item.relOrigin.z + lz;
-                if (rayPushScale > 0.0f) {
-                    const float d = std::sqrt(rx * rx + ry * ry + rz * rz);
-                    const float push = (d > 1.0f) ? std::min(d * rayPushScale, maxPush) : 0.0f;
-                    const float s = (d > 1.0f) ? (1.0f + push / d) : 1.0f;
-                    fns.vertex(tessellator, rx * s, ry * s, rz * s);
-                } else {
-                    fns.vertex(tessellator, rx, ry, rz);
-                }
-            };
+            for (size_t qi = slice.start; qi < slice.end; ++qi) {
+                if (emittedPassQuads >= passQuadBudget) break;
+                const auto& item = queue[qi];
+                const TessQuad& q = *item.quad;
+                // Fast-skip fog math for ~80% of quads strictly inside fogStart (item.dist == 0).
+                const float fogT = (item.dist > 0.0f)
+                    ? std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f)
+                    : 0.0f;
+                const float ca = 1.0f;
+                const float yBias = item.isLoadedOverlay ? overlayYBias : sliceBaseYBias;
+                auto emitVert = [&](float lx, float ly, float lz) {
+                    fns.vertex(tessellator,
+                               item.relOrigin.x + lx,
+                               item.relOrigin.y + ly + yBias,
+                               item.relOrigin.z + lz);
+                };
 
-            const int baseWX = item.sec->pos.worldMinX();
-            const int baseWZ = item.sec->pos.worldMinZ();
-            const float topLy = q.pos[0].y;
+                const float topLy = q.pos[0].y;
+                const float texMul = doMicroTex ? q.texMul : 1.0f;
 
-            // Emit watertight mesh quads directly (zero mid-edge T-junction splits, zero white sky cracks,
-            // and 6x-10x lower CPU vertex overhead per frame).
-            float texMul = 1.0f;
-            if (doMicroTex) {
-                const int wxKey = static_cast<int>(std::floor(baseWX + q.center.x));
-                const int wyKey = static_cast<int>(std::floor(q.center.y));
-                const int wzKey = static_cast<int>(std::floor(baseWZ + q.center.z));
-                const float fine  = texNoise(wxKey >> 1, wyKey, wzKey >> 1);
-                const float patch = texNoise(wxKey >> 3, wyKey >> 2, wzKey >> 3);
-                const float amp = isWater ? 0.022f : ((q.faceDir == 1) ? 0.036f : 0.032f);
-                texMul = std::clamp(1.0f + fine * amp + patch * 0.014f, 0.94f, 1.035f);
-            }
+                float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+                applyVibranceAndFog(q.r, q.g, q.b, fogT, texMul, cr, cg, cb);
 
-            if (doNoise) {
-                const float drop = 1.0f - computeFogFactor(item.dist, 128.0f, 448.0f);
-                const uint32_t qhx = static_cast<uint32_t>(static_cast<int>(std::floor(q.center.x * 0.5f)));
-                const uint32_t qhy = static_cast<uint32_t>(static_cast<int>(std::floor(q.center.y * 0.5f)));
-                const uint32_t qhz = static_cast<uint32_t>(static_cast<int>(std::floor(q.center.z * 0.5f)));
-                uint32_t nh = (qhx * 374761393u) ^ (qhy * 668265263u) ^ (qhz * 2147483647u)
-                            ^ (static_cast<uint32_t>(q.faceDir) * 1597334677u);
-                nh = (nh ^ (nh >> 13)) * 1274126177u;
-                nh ^= (nh >> 16);
-                const float noise = (static_cast<float>(nh & 3u) / 3.0f - 0.5f) * 2.0f;
-                texMul *= 1.0f + noise * 0.065f * drop;
-            }
-
-            float cr = 0.0f, cg = 0.0f, cb = 0.0f;
-            applyVibranceAndFog(q.r, q.g, q.b, fogT, texMul, cr, cg, cb);
-
-            ensureOpen();
-            fns.color(tessellator, cr, cg, cb, ca);
+                ensureOpen();
+                fns.color(tessellator, cr, cg, cb, ca);
             if (item.hasOverrideBounds) {
-                emitVert(item.ovMinX, topLy, item.ovMinZ);
-                emitVert(item.ovMinX, topLy, item.ovMaxZ);
-                emitVert(item.ovMaxX, topLy, item.ovMaxZ);
-                emitVert(item.ovMaxX, topLy, item.ovMinZ);
+                if (q.faceDir == 1) {
+                    emitVert(item.ovMinX, topLy, item.ovMinZ);
+                    emitVert(item.ovMinX, topLy, item.ovMaxZ);
+                    emitVert(item.ovMaxX, topLy, item.ovMaxZ);
+                    emitVert(item.ovMaxX, topLy, item.ovMinZ);
+                } else {
+                    for (int k = 0; k < 4; ++k) {
+                        const float lx = std::clamp(q.pos[k].x, item.ovMinX, item.ovMaxX);
+                        const float lz = std::clamp(q.pos[k].z, item.ovMinZ, item.ovMaxZ);
+                        emitVert(lx, q.pos[k].y, lz);
+                    }
+                }
             } else {
                 for (int k = 0; k < 4; ++k) {
                     emitVert(q.pos[k].x, q.pos[k].y, q.pos[k].z);
@@ -939,13 +1110,14 @@ void LodRenderer::renderViaTessellator(
             if (batchQuads >= kMaxQuadsPerBatch) {
                 flushBatch();
             }
+            }
         }
         flushBatch();
     };
 
-    emitQueue(mOpaqueDrawQueue, false);
+    emitQueue(mOpaqueDrawQueue, mOpaqueSlices, false);
     if (!mWaterDrawQueue.empty()) {
-        emitQueue(mWaterDrawQueue, true);
+        emitQueue(mWaterDrawQueue, mWaterSlices, true);
     }
 
     outStats.visibleOpaqueSections    = opaqueSections.size();

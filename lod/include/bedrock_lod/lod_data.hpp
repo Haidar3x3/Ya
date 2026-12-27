@@ -14,6 +14,7 @@ static constexpr uint8_t kDataFlagFoliage   = 1u << 1; // Leaf canopy block (kee
 static constexpr uint8_t kDataFlagSandCliff      = 1u << 2; // Sandstone/sand strata on cliffs
 static constexpr uint8_t kDataFlagSnowCliff      = 1u << 3; // Snow cap over slate cliff stone
 static constexpr uint8_t kDataFlagNeedsBiomeTint = 1u << 4; // Captured grass/foliage/water awaiting biome colormap tint
+static constexpr uint8_t kDataFlagUnknownBlock   = 1u << 5; // Unrecognized block fallback (avoid emitting giant grey slabs)
 
 /// 64-bit packed columnar data span inspired by Distant Horizons FullDataPoint.
 /// Bit layout (LSB -> MSB):

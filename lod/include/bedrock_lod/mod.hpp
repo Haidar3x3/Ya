@@ -20,6 +20,7 @@ public:
     static BedrockLodMod& instance();
 
     BedrockLodMod();
+    ~BedrockLodMod();
 
     bool load();
     bool enable();

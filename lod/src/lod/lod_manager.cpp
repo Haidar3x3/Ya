@@ -110,9 +110,13 @@ void LodManager::submitSourceSection(std::shared_ptr<LodSectionData> section) {
     {
         std::lock_guard<std::mutex> aLock(mActiveMutex);
         cam = mLastCameraPos;
-        if (isActiveLocked(pos)) {
-            toRebuild.push_back(pos);
-        }
+        auto markRebuild = [&](const SectionPos& target) {
+            mBuiltRevisions.erase(target);
+            if (isActiveLocked(target)) {
+                toRebuild.push_back(target);
+            }
+        };
+        markRebuild(pos);
         const std::array<SectionPos, 4> neighbors = {{
             {pos.level, pos.x,     pos.z - 1},
             {pos.level, pos.x,     pos.z + 1},
@@ -120,11 +124,9 @@ void LodManager::submitSourceSection(std::shared_ptr<LodSectionData> section) {
             {pos.level, pos.x + 1, pos.z    }
         }};
         for (const auto& nb : neighbors) {
-            if (isActiveLocked(nb)) {
-                toRebuild.push_back(nb);
-            }
+            markRebuild(nb);
         }
-        // Invalidate coarse ancestor cache entries immediately, but ONLY queue them if active.
+        // Invalidate coarse ancestor cache entries immediately, and queue active ones.
         SectionPos cur = pos;
         while (static_cast<int>(cur.level) + 1 < kMaxLodLevels) {
             auto floorDiv2 = [](int32_t v) -> int32_t {
@@ -136,9 +138,7 @@ void LodManager::submitSourceSection(std::shared_ptr<LodSectionData> section) {
                 floorDiv2(cur.z)
             };
             mCache.remove(parent);
-            if (isActiveLocked(parent)) {
-                toRebuild.push_back(parent);
-            }
+            markRebuild(parent);
             cur = parent;
         }
     }
@@ -149,13 +149,13 @@ void LodManager::submitSourceSection(std::shared_ptr<LodSectionData> section) {
 
     std::lock_guard<std::mutex> qLock(mQueueMutex);
     for (const auto& target : toRebuild) {
+        uint64_t targetRev = (epoch << 32) | 1ULL;
         if (target == pos) {
-            enqueueJobLocked(target, dist2For(target), rev, epoch);
-        } else if (auto nData = mCache.get(target, false)) {
-            enqueueJobLocked(target, dist2For(target), nData->revision, epoch);
+            targetRev = rev;
         } else {
-            enqueueJobLocked(target, dist2For(target), 0, epoch);
+            mCache.revisionIfCached(target, targetRev);
         }
+        enqueueJobLocked(target, dist2For(target), targetRev, epoch);
     }
     mQueueCv.notify_all();
 }
@@ -181,7 +181,7 @@ void LodManager::propagateParentsLocked(const SectionPos& childPos, const Vec3d&
         if (active) {
             const double dx = parent.worldCenterX() - cameraPos.x;
             const double dz = parent.worldCenterZ() - cameraPos.z;
-            enqueueJobLocked(parent, dx * dx + dz * dz, 0, epoch);
+            enqueueJobLocked(parent, dx * dx + dz * dz, (epoch << 32) | 1ULL, epoch);
         }
         cur = parent;
     }
@@ -207,7 +207,7 @@ void LodManager::resetGeneratedSections() {
         std::lock_guard<std::mutex> qLock(mQueueMutex);
         std::priority_queue<BuildJob> empty;
         mJobQueue.swap(empty);
-        mQueuedSet.clear();
+        mQueuedRevs.clear();
     }
     {
         std::lock_guard<std::mutex> cLock(mCompletedMutex);
@@ -288,11 +288,12 @@ void LodManager::update(const Vec3d& cameraPos, float vanillaRenderDistanceBlock
     const double innerCull = 0.0;
 
     // Keep LOD0 crisp around vanilla chunks (~48 blocks beyond loaded edge) without
-    // ballooning into 1,000+ LOD0 sections that starve the outer horizon on mobile.
-    const double t0 = std::min(maxDist * 0.45, std::max(cfg.lod0MaxDistance * scale, vanillaBase + 48.0));
-    const double t1 = std::min(maxDist * 0.65, std::max(cfg.lod1MaxDistance * scale, t0 + 80.0));
-    const double t2 = std::min(maxDist * 0.84, std::max(cfg.lod2MaxDistance * scale, t1 + 96.0));
-    const double t3 = std::min(maxDist * 0.96, std::max(cfg.lod3MaxDistance * scale, t2 + 96.0));
+    // allowing dynamic quality scaling to shrink LOD1/LOD2 blobs into the player's face.
+    const double t0Floor = std::min(maxDist, vanillaBase + 48.0);
+    const double t0 = std::max(t0Floor, std::min(maxDist * 0.72, std::max(cfg.lod0MaxDistance * scale, vanillaBase + 48.0)));
+    const double t1 = std::min(maxDist * 0.82, std::max(cfg.lod1MaxDistance * scale, t0 + 64.0));
+    const double t2 = std::min(maxDist * 0.91, std::max(cfg.lod2MaxDistance * scale, t1 + 64.0));
+    const double t3 = std::min(maxDist * 0.97, std::max(cfg.lod3MaxDistance * scale, t2 + 48.0));
     const std::array<double, 4> adaptThresh = {t0, t1, t2, t3};
     const double h = static_cast<double>(std::clamp(cfg.transitionHysteresis, 0.0f, 0.35f));
 
@@ -338,7 +339,8 @@ void LodManager::update(const Vec3d& cameraPos, float vanillaRenderDistanceBlock
         const double edge = adaptThresh[static_cast<size_t>(lvl - 1)];
         const auto prevIt = prevSplitStates.find(sp);
         const bool wasSplit = (prevIt != prevSplitStates.end()) ? prevIt->second : false;
-        const double splitLimit = wasSplit ? edge * (1.0 + h) : edge * (1.0 - h * 0.5);
+        const double splitH = std::min(h, 0.05);
+        const double splitLimit = wasSplit ? edge * (1.0 + splitH) : edge * (1.0 - splitH * 0.5);
         const bool shouldSplit = (boxDist <= splitLimit);
         nextSplitStates[sp] = shouldSplit;
 
@@ -375,12 +377,18 @@ void LodManager::update(const Vec3d& cameraPos, float vanillaRenderDistanceBlock
         // Compute movement delta BEFORE overwriting mLastCameraPos (fixes dead rekeyQueue bug).
         const double moveX = cameraPos.x - mLastCameraPos.x;
         const double moveZ = cameraPos.z - mLastCameraPos.z;
-        rekeyQueue = (moveX * moveX + moveZ * moveZ >= 256.0);
+        rekeyQueue = (moveX * moveX + moveZ * moveZ >= 144.0);
         mLastCameraPos = cameraPos;
         std::unordered_set<SectionPos, SectionPosHash> newSet(desired.begin(), desired.end());
         for (const auto& oldPos : mActiveSections) {
             if (newSet.find(oldPos) == newSet.end()) {
-                evicted.push_back(oldPos);
+                // Always clear built revision so revisiting a previously visited section rebuilds cleanly.
+                mBuiltRevisions.erase(oldPos);
+                // Only immediately evict sections that actually moved well out of render distance;
+                // sections transitioning LOD levels stay rendered until replacements upload.
+                if (aabbHorizDist(oldPos) > maxDist + 96.0) {
+                    evicted.push_back(oldPos);
+                }
             }
         }
         mActiveSections = desired;
@@ -393,46 +401,55 @@ void LodManager::update(const Vec3d& cameraPos, float vanillaRenderDistanceBlock
         for (const auto& p : evicted) evictCb(p);
     }
 
-    // Schedule any unbuilt or outdated active sections prioritized radially nearest-first.
+    // Schedule any unbuilt or outdated active sections prioritized strictly by tier then radius.
     const uint64_t epoch = mWorldGenEpoch.load(std::memory_order_relaxed);
     std::vector<BuildJob> toEnqueue;
     toEnqueue.reserve(desired.size());
     {
         std::lock_guard<std::mutex> aLock(mActiveMutex);
         for (const auto& sp : desired) {
-            const bool hasReal = mCache.contains(sp);
+            uint64_t expectedRev = (epoch << 32) | 1ULL;
+            const bool hasReal = mCache.revisionIfCached(sp, expectedRev);
             if (!hasReal && !cfg.enableDistantWorldGen) continue;
 
             const double dx = sp.worldCenterX() - cameraPos.x;
             const double dz = sp.worldCenterZ() - cameraPos.z;
-            uint64_t expectedRev = (epoch << 32) | 1ULL;
-            if (hasReal) {
-                if (auto d = mCache.get(sp, false)) expectedRev = d->revision;
-            }
 
             auto it = mBuiltRevisions.find(sp);
             if (it == mBuiltRevisions.end() || it->second != expectedRev) {
                 toEnqueue.push_back({sp, dx * dx + dz * dz, expectedRev, epoch});
             }
         }
-    }
-    if (!toEnqueue.empty() || rekeyQueue) {
-        std::lock_guard<std::mutex> qLock(mQueueMutex);
-        if (rekeyQueue && !mJobQueue.empty()) {
-            // Re-score queued jobs when the player moves so newly approached chunks jump ahead.
-            std::priority_queue<BuildJob> fresh;
-            while (!mJobQueue.empty()) {
-                BuildJob j = mJobQueue.top();
-                mJobQueue.pop();
-                const double dx = j.pos.worldCenterX() - cameraPos.x;
-                const double dz = j.pos.worldCenterZ() - cameraPos.z;
-                j.priorityDist2 = (dx * dx + dz * dz) + static_cast<double>(static_cast<int>(j.pos.level)) * 2048.0;
-                fresh.push(j);
+
+        if (!toEnqueue.empty() || rekeyQueue) {
+            std::lock_guard<std::mutex> qLock(mQueueMutex);
+            if (rekeyQueue && !mJobQueue.empty()) {
+                // Prune inactive/stale jobs and re-score active queued jobs nearest-first.
+                std::priority_queue<BuildJob> fresh;
+                while (!mJobQueue.empty()) {
+                    BuildJob j = mJobQueue.top();
+                    mJobQueue.pop();
+                    if (j.epoch != epoch || !isActiveLocked(j.pos)) {
+                        auto rIt = mQueuedRevs.find(j.pos);
+                        if (rIt != mQueuedRevs.end() && rIt->second == j.revision) {
+                            mQueuedRevs.erase(rIt);
+                        }
+                        continue;
+                    }
+                    auto rIt = mQueuedRevs.find(j.pos);
+                    if (rIt == mQueuedRevs.end() || rIt->second != j.revision) {
+                        continue;
+                    }
+                    const double dx = j.pos.worldCenterX() - cameraPos.x;
+                    const double dz = j.pos.worldCenterZ() - cameraPos.z;
+                    j.priorityDist2 = (dx * dx + dz * dz) + static_cast<double>(static_cast<int>(j.pos.level)) * 1000000.0;
+                    fresh.push(j);
+                }
+                mJobQueue.swap(fresh);
             }
-            mJobQueue.swap(fresh);
-        }
-        for (const auto& job : toEnqueue) {
-            enqueueJobLocked(job.pos, job.priorityDist2, job.revision, job.epoch);
+            for (const auto& job : toEnqueue) {
+                enqueueJobLocked(job.pos, job.priorityDist2, job.revision, job.epoch);
+            }
         }
     }
     mQueueCv.notify_all();
@@ -461,21 +478,33 @@ std::vector<SectionPos> LodManager::getActiveSections() const {
 }
 
 std::vector<std::shared_ptr<LodSectionMesh>> LodManager::drainCompletedMeshes(size_t limit) {
-    Vec3d cam{};
-    {
-        std::lock_guard<std::mutex> aLock(mActiveMutex);
-        cam = mLastCameraPos;
-    }
     std::vector<std::shared_ptr<LodSectionMesh>> out;
-    std::lock_guard<std::mutex> lock(mCompletedMutex);
+    if (limit == 0) return out;
+
+    // Consistent lock order: mActiveMutex -> mCompletedMutex.
+    std::lock_guard<std::mutex> aLock(mActiveMutex);
+    std::lock_guard<std::mutex> cLock(mCompletedMutex);
+    if (mCompletedQueue.empty()) return out;
+
+    // Drop any stale/no-longer-active completed meshes BEFORE upload so an obsolete coarse
+    // LOD2..3 build can never land on top of newly split LOD0 children near the player,
+    // and obsolete LOD0 builds cannot linger in random outer spots.
+    mCompletedQueue.erase(
+        std::remove_if(mCompletedQueue.begin(), mCompletedQueue.end(),
+                       [this](const std::shared_ptr<LodSectionMesh>& m) {
+                           return !m || !isActiveLocked(m->pos);
+                       }),
+        mCompletedQueue.end());
+
     const size_t n = std::min(limit, mCompletedQueue.size());
-    if (mCompletedQueue.size() > n && n > 0) {
-        // Upload nearest/highest-detail completed meshes FIRST instead of FIFO.
+    if (n == 0) return out;
+
+    if (mCompletedQueue.size() > n) {
+        const Vec3d cam = mLastCameraPos;
         auto score = [&cam](const std::shared_ptr<LodSectionMesh>& m) noexcept -> double {
-            if (!m) return 1.0e30;
             const double dx = m->pos.worldCenterX() - cam.x;
             const double dz = m->pos.worldCenterZ() - cam.z;
-            return (dx * dx + dz * dz) + static_cast<double>(static_cast<int>(m->pos.level)) * 2048.0;
+            return (dx * dx + dz * dz) + static_cast<double>(static_cast<int>(m->pos.level)) * 1000000.0;
         };
         std::partial_sort(mCompletedQueue.begin(),
                           mCompletedQueue.begin() + static_cast<ptrdiff_t>(n),
@@ -509,11 +538,12 @@ bool LodManager::isActiveLocked(const SectionPos& pos) const noexcept {
 }
 
 void LodManager::enqueueJobLocked(const SectionPos& pos, double dist2, uint64_t revision, uint64_t epoch) {
-    if (mQueuedSet.find(pos) != mQueuedSet.end()) return;
-    mQueuedSet.insert(pos);
-    // Balanced radial ring priority: builds nearest chunks first with a gentle LOD bias
-    // so close LOD0 finishes rapidly WITHOUT starving the distant LOD1..LOD4 horizon.
-    const double tieredPriority = dist2 + static_cast<double>(static_cast<int>(pos.level)) * 2048.0;
+    auto it = mQueuedRevs.find(pos);
+    if (it != mQueuedRevs.end() && it->second == revision) return;
+    mQueuedRevs[pos] = revision;
+    // Strict tier priority (1e6 per LOD level) ensures all close LOD0 chunks finish
+    // radially nearest-first before coarse LOD1..LOD4 sections.
+    const double tieredPriority = dist2 + static_cast<double>(static_cast<int>(pos.level)) * 1000000.0;
     mJobQueue.push({pos, tieredPriority, revision, epoch});
 }
 
@@ -597,7 +627,11 @@ void LodManager::workerLoop() {
             if (!mRunning.load(std::memory_order_relaxed)) break;
             job = mJobQueue.top();
             mJobQueue.pop();
-            mQueuedSet.erase(job.pos);
+            auto qIt = mQueuedRevs.find(job.pos);
+            if (qIt == mQueuedRevs.end() || job.revision != qIt->second) {
+                continue; // Superseded by newer revision already queued
+            }
+            mQueuedRevs.erase(qIt);
         }
 
         // Drop stale-epoch or no-longer-active jobs before spending CPU meshing them.

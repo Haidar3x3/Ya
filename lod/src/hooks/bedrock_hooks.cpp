@@ -17,9 +17,6 @@
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
 #include <dlfcn.h>
-#include <link.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #endif
 
 #if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
@@ -80,6 +77,36 @@ bool isNonTerrainClutterName(const std::string& fullName) noexcept {
            name.find("web") != std::string_view::npos;
 }
 
+bool shouldActivatePointerFallback(uint64_t decodedNames, uint64_t unreadableNames) noexcept {
+    if (unreadableNames < 8ULL) return false;
+    return (decodedNames == 0ULL) || (unreadableNames > decodedNames * 2ULL);
+}
+
+bool classifyChunkTerrainProbe(const ChunkTerrainProbeSample& sample, bool pointerFallbackActive) noexcept {
+    // If block-name offsets shifted on a newer Bedrock build so names cannot be decoded reliably,
+    // trust non-null chunk pointers instead of treating every real chunk as air and clipping inside it.
+    if (pointerFallbackActive) {
+        return true;
+    }
+    if (sample.surfaceHits >= 3) {
+        return true;
+    }
+    // 2 solid surface hits + no deep-only placeholder skew is enough for narrow islands/edges.
+    if (sample.surfaceHits >= 2 && sample.deepOnlyHits <= 1) {
+        return true;
+    }
+    // In Nether/End or superflat worlds (where y <= -55 IS the real terrain), accept 2+ hits.
+    if (sample.allowDeepSurface && (sample.surfaceHits + sample.deepOnlyHits) >= 2) {
+        return true;
+    }
+    // If a non-null chunk contains 2+ non-air blocks whose names failed decoding (and zero confirmed
+    // deep-only placeholder hits), mask conservatively so LOD never clips inside real rendered blocks.
+    if (sample.surfaceHits == 0 && sample.deepOnlyHits == 0 && sample.unreadableHits >= 2) {
+        return true;
+    }
+    return false;
+}
+
 ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
     std::string_view name = fullName;
     if (name.rfind("minecraft:", 0) == 0) {
@@ -87,7 +114,8 @@ ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
     }
 
     if (name.empty() || name == "air" || name == "cave_air" || name == "void_air" ||
-        name == "structure_void" || name == "light_block") {
+        name == "structure_void" || name == "light_block" || name == "barrier" ||
+        name.find("glass") != std::string_view::npos || name == "iron_bars") {
         return {0, 0, 0, BlockMaterialClass::Air, 0};
     }
     if (name.find("water") != std::string_view::npos || name == "bubble_column") {
@@ -288,7 +316,47 @@ ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
     if (name.find("end_stone") != std::string_view::npos) {
         return {212, 214, 164, BlockMaterialClass::OpaqueSolid, 0};
     }
-    return {126, 128, 126, BlockMaterialClass::OpaqueSolid, 0};
+    if (name.find("pumpkin") != std::string_view::npos) {
+        return {198, 120, 32, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("melon") != std::string_view::npos) {
+        return {114, 146, 38, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("bamboo") != std::string_view::npos) {
+        return {98, 144, 48, BlockMaterialClass::Foliage, kDataFlagFoliage};
+    }
+    if (name.find("sculk") != std::string_view::npos) {
+        return {24, 52, 62, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("bone_block") != std::string_view::npos) {
+        return {218, 214, 194, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("chest") != std::string_view::npos || name.find("barrel") != std::string_view::npos ||
+        name.find("crafting_table") != std::string_view::npos) {
+        return {142, 102, 58, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("green") != std::string_view::npos) {
+        return {84, 118, 48, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("brown") != std::string_view::npos) {
+        return {108, 76, 52, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("white") != std::string_view::npos) {
+        return {224, 224, 224, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("red") != std::string_view::npos) {
+        return {166, 62, 56, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("yellow") != std::string_view::npos) {
+        return {216, 184, 62, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("blue") != std::string_view::npos) {
+        return {62, 92, 168, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    if (name.find("orange") != std::string_view::npos) {
+        return {208, 122, 48, BlockMaterialClass::OpaqueSolid, 0};
+    }
+    return {126, 128, 126, BlockMaterialClass::OpaqueSolid, kDataFlagUnknownBlock};
 }
 
 namespace {
@@ -334,7 +402,27 @@ struct ChunkKeyHash {
 std::mutex gLoadedChunksMutex;
 std::unordered_set<ChunkKey, ChunkKeyHash> gLoadedVanillaChunks;
 LoadedChunkGrid gLoadedChunkGrid{};
+std::atomic<bool>  gHasValidLoadedGrid{false};
 std::atomic<float> gLoadedVanillaRadiusBlocks{128.0f};
+std::atomic<uint32_t> gVerifiedChunkCountStat{0};
+std::atomic<uint32_t> gEmptyChunksSkippedStat{0};
+std::atomic<uint32_t> gScanRadiusChunksStat{0};
+std::atomic<uint64_t> gUnreadableNameCountStat{0};
+std::atomic<uint64_t> gDecodedNameCountStat{0};
+std::atomic<uint64_t> gWorldgenHookCallsStat{0};
+std::atomic<uint64_t> gChunkSourceHookCallsStat{0};
+std::atomic<bool>     gPointerFallbackActive{false};
+std::atomic<bool>     gAirHintReadyStat{false};
+std::atomic<bool>     gVtableDiagLogged{false};
+std::atomic<int>      gObservedMaxChunkRadius{16};
+std::mutex            gSampleNameMutex;
+std::string           gLastSampleBlockName;
+
+// Runtime-overridable Block/HashedString struct offsets (defaults match Bedrock 1.26.71 arm64).
+std::atomic<int> gOffBlockBlockType{static_cast<int>(Offsets::Block_BlockType)};
+std::atomic<int> gOffBlockTypeNameInfo{static_cast<int>(Offsets::BlockType_NameInfo)};
+std::atomic<int> gOffNameInfoFullName{static_cast<int>(Offsets::NameInfo_FullName)};
+std::atomic<int> gOffHashedStringString{static_cast<int>(Offsets::HashedString_String)};
 
 std::string extractJsonStringField(const std::string& json, const std::string& key) {
     const std::string needle = "\"" + key + "\"";
@@ -400,6 +488,8 @@ using GetRegionFn         = void* (*)(void* clientInstance);
 using GetBlockFn          = const void* (*)(void* blockSource, const BlockPos& pos);
 using GetChunkFn          = void* (*)(void* blockSource, const ChunkPos& pos);
 using GetDimensionIdFn    = int (*)(void* blockSource);
+using GenericPassFn       = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                          uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 
 EglSwapBuffersFn gOrigEglSwapBuffers = nullptr;
 void*            gEglSwapTarget      = nullptr;
@@ -412,7 +502,12 @@ void*            gSetupFogTarget     = nullptr;
 
 ClientUpdateFn   gOrigClientUpdate   = nullptr;
 void*            gClientUpdateTarget = nullptr;
-ClientUpdateFn*  gClientUpdateVtableSlot = nullptr;
+
+GenericPassFn    gOrigWorldgenFn     = nullptr;
+void*            gWorldgenTarget     = nullptr;
+
+GenericPassFn    gOrigChunkSourceFn  = nullptr;
+void*            gChunkSourceTarget  = nullptr;
 
 GetLocalPlayerFn gGetLocalPlayer     = nullptr;
 GetRegionFn      gGetRegion          = nullptr;
@@ -421,6 +516,18 @@ GetChunkFn       gGetChunk           = nullptr;
 GetDimensionIdFn gGetDimensionId     = nullptr;
 
 TessellatorFns   gTessFns{};
+
+uintptr_t hook_overworldGenerator(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                  uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    gWorldgenHookCallsStat.fetch_add(1, std::memory_order_relaxed);
+    return gOrigWorldgenFn ? gOrigWorldgenFn(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
+}
+
+uintptr_t hook_chunkSourceLoadChunk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                    uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    gChunkSourceHookCallsStat.fetch_add(1, std::memory_order_relaxed);
+    return gOrigChunkSourceFn ? gOrigChunkSourceFn(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
+}
 
 std::atomic<bool>     gFogOverrideEnabled{true};
 std::atomic<bool>     gChunkCaptureEnabled{true};
@@ -432,6 +539,7 @@ std::atomic<int>      gLodMaxDistBlocks{640};
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
 std::atomic<float>    gLastVanillaFogEnd{128.0f};
+std::atomic<float>    gLastInjectedFogEnd{0.0f};
 std::atomic<float>    gCameraFwdX{0.0f};
 std::atomic<float>    gCameraFwdZ{1.0f};
 std::atomic<float>    gCameraHorizWeight{1.0f};
@@ -454,22 +562,33 @@ struct CapturedChunkState {
     bool     hasTerrain{false};
 };
 
+struct VerifiedChunkEntry {
+    uint64_t  tick{0};
+    uintptr_t chunkPtr{0};
+};
+
 std::mutex gCaptureMutex;
 std::unordered_map<ChunkKey, CapturedChunkState, ChunkKeyHash> gCapturedStateByChunk;
-std::unordered_set<ChunkKey, ChunkKeyHash> gVerifiedChunks;
+std::unordered_map<ChunkKey, VerifiedChunkEntry, ChunkKeyHash> gVerifiedChunks;
 std::unordered_set<ChunkKey, ChunkKeyHash> gScannedStructureChunks;
 
 std::unordered_map<ChunkKey, uint64_t, ChunkKeyHash> gLastEmptyProbeTick;
+std::atomic<uint64_t> gLastRefreshTick{0};
+std::atomic<int>      gLastRefreshPCX{0x7FFFFFFF};
+std::atomic<int>      gLastRefreshPCZ{0x7FFFFFFF};
 
 inline bool isPlausibleBlockName(std::string_view sv) noexcept {
-    if (sv.size() < 2 || sv.size() >= 192) return false;
+    if (sv.size() < 3 || sv.size() >= 192) return false;
+    const bool hasNamespace = sv.rfind("minecraft:", 0) == 0;
+    size_t lowerCount = 0;
     for (unsigned char c : sv) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              c == '_' || c == ':' || c == '-' || c == '.' || c == '/')) {
+        if (c >= 'a' && c <= 'z') {
+            ++lowerCount;
+        } else if (!((c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-' || c == '.' || c == '/')) {
             return false;
         }
     }
-    return true;
+    return hasNamespace || (sv.size() >= 4 && lowerCount >= 3);
 }
 
 std::string tryReadLibcxxString(const void* addr) noexcept {
@@ -519,72 +638,147 @@ std::string tryReadLibcxxString(const void* addr) noexcept {
 std::string readHashedBlockName(const void* block) {
     if (!isValidPtr(block)) return {};
     const auto* bbytes = static_cast<const std::byte*>(block);
-    const void* blockType = *reinterpret_cast<void* const*>(bbytes + Offsets::Block_BlockType);
+    const int offBT = gOffBlockBlockType.load(std::memory_order_relaxed);
+    const int offNI = gOffBlockTypeNameInfo.load(std::memory_order_relaxed);
+    const int offFN = gOffNameInfoFullName.load(std::memory_order_relaxed);
+    const int offHS = gOffHashedStringString.load(std::memory_order_relaxed);
+    if (offBT <= 0 || offBT > 0x400 || offNI < 0 || offNI > 0x400 ||
+        offFN < 0 || offFN > 0x200 || offHS < 0 || offHS > 0x80) {
+        return {};
+    }
+    const void* blockType = *reinterpret_cast<void* const*>(bbytes + offBT);
     if (!isValidPtr(blockType)) return {};
     const auto* tbytes = static_cast<const std::byte*>(blockType);
-    const auto* namePtr = tbytes + Offsets::BlockType_NameInfo + Offsets::NameInfo_FullName;
+    const auto* namePtr = tbytes + offNI + offFN;
     const uint32_t kind = *reinterpret_cast<const uint32_t*>(namePtr + Offsets::HashedString_Kind);
     if (kind == 1) {
-        const auto* sv = reinterpret_cast<const std::string_view*>(namePtr + Offsets::HashedString_String);
+        const auto* sv = reinterpret_cast<const std::string_view*>(namePtr + offHS);
         if (sv->size() >= 2 && sv->size() < 192 && isValidPtr(sv->data()) && isPlausibleBlockName(*sv)) {
             return std::string(*sv);
         }
     }
     // Note: in Bedrock HashedString, +0x20 is often mLastMatch* (non-0/non-1 pointer at runtime),
-    // NOT an enum tag. Always attempt validated libc++ std::string extraction from +0x08.
-    return tryReadLibcxxString(namePtr + Offsets::HashedString_String);
+    // NOT an enum tag. Always attempt validated libc++ std::string extraction from +offHS.
+    return tryReadLibcxxString(namePtr + offHS);
+}
+
+enum class BlockProbeState : uint8_t {
+    Air,
+    Solid,
+    Unreadable
+};
+
+BlockProbeState probeBlockState(const void* block, const void* airHint, std::string* outName = nullptr) {
+    if (!isValidPtr(block)) return BlockProbeState::Air;
+    if (airHint && block == airHint) {
+        return BlockProbeState::Air;
+    }
+    std::string name = readHashedBlockName(block);
+    if (name.empty()) {
+        gUnreadableNameCountStat.fetch_add(1, std::memory_order_relaxed);
+        return BlockProbeState::Unreadable;
+    }
+    gDecodedNameCountStat.fetch_add(1, std::memory_order_relaxed);
+    if (name == "minecraft:air" || name == "air" ||
+        name == "minecraft:cave_air" || name == "cave_air" ||
+        name == "minecraft:void_air" || name == "void_air" ||
+        name == "minecraft:structure_void" || name == "structure_void" ||
+        name == "minecraft:light_block" || name == "light_block" ||
+        name == "minecraft:barrier" || name == "barrier") {
+        return BlockProbeState::Air;
+    }
+    if (outName) *outName = std::move(name);
+    return BlockProbeState::Solid;
 }
 
 bool isAirOrNullBlock(const void* block, const void* airHint) {
-    if (!isValidPtr(block)) return true;
-    if (airHint && block == airHint) return true;
-    const std::string name = readHashedBlockName(block);
     // Critical anti-grey-cube guard: never treat an unreadable/empty block name as solid terrain!
-    if (name.empty()) return true;
-    return name == "minecraft:air" || name == "air" ||
-           name == "minecraft:cave_air" || name == "cave_air" ||
-           name == "minecraft:void_air" || name == "void_air" ||
-           name == "minecraft:structure_void" || name == "structure_void" ||
-           name == "minecraft:light_block" || name == "light_block";
+    return probeBlockState(block, airHint) != BlockProbeState::Solid;
 }
 
 const void* probeAirHint(void* region, int sampleX = 0, int sampleY = 319, int sampleZ = 0) {
     const void* cached = gCachedAirBlock.load(std::memory_order_relaxed);
-    if (isValidPtr(cached)) return cached;
+    if (isValidPtr(cached)) {
+        gAirHintReadyStat.store(true, std::memory_order_relaxed);
+        return cached;
+    }
     if (!isValidPtr(region) || !gGetBlock) return nullptr;
     const void* sky = gGetBlock(region, {sampleX, std::clamp(sampleY, 200, 319), sampleZ});
     if (isValidPtr(sky)) {
         const std::string name = readHashedBlockName(sky);
         if (name.find("air") != std::string::npos) {
             gCachedAirBlock.store(sky, std::memory_order_relaxed);
+            gAirHintReadyStat.store(true, std::memory_order_relaxed);
             return sky;
         }
     }
     return nullptr;
 }
 
-// Fast 5-column sparse probe verifying a chunk pointer actually holds generated/populated
-// terrain rather than an empty placeholder (which previously punched blank holes in LOD!).
+// Fast 5-column sparse probe verifying a chunk holds genuinely populated surface terrain
+// rather than an empty or bedrock-only placeholder (prevents both holes AND real-chunk overlap).
 bool probeChunkHasRealTerrain(void* region, const void* air, int cx, int cz) {
     if (!isValidPtr(region) || !gGetBlock) return false;
     const int baseX = cx * kSectionCells;
     const int baseZ = cz * kSectionCells;
     static constexpr int kProbeCoords[5][2] = {{8, 8}, {3, 3}, {12, 3}, {3, 12}, {12, 12}};
-    static constexpr int kProbeYs[10] = {64, 88, 120, 160, 200, 48, 24, 0, -32, -60};
-    int hits = 0;
+    static constexpr int kPrimaryYs[4] = {64, 96, 128, 48};
+    static constexpr int kExtraYs[4]   = {160, 200, 24, 0};
+    static constexpr int kDeepYs[2]    = {-32, -60};
+
+    const int dimId = gCurrentDimensionId.load(std::memory_order_relaxed);
+    ChunkTerrainProbeSample sample{};
+    sample.allowDeepSurface = (dimId != 0);
+
     for (const auto& pt : kProbeCoords) {
         const int wx = baseX + pt[0];
         const int wz = baseZ + pt[1];
-        for (int y : kProbeYs) {
-            const void* blk = gGetBlock(region, {wx, y, wz});
-            if (!isAirOrNullBlock(blk, air)) {
-                ++hits;
-                if (hits >= 2) return true;
+        bool colHitSurface = false;
+        bool colUnreadable = false;
+        for (int y : kPrimaryYs) {
+            const auto st = probeBlockState(gGetBlock(region, {wx, y, wz}), air);
+            if (st == BlockProbeState::Solid) {
+                ++sample.surfaceHits;
+                colHitSurface = true;
                 break;
+            }
+            if (st == BlockProbeState::Unreadable) colUnreadable = true;
+        }
+        if (!colHitSurface) {
+            for (int y : kExtraYs) {
+                const auto st = probeBlockState(gGetBlock(region, {wx, y, wz}), air);
+                if (st == BlockProbeState::Solid) {
+                    ++sample.surfaceHits;
+                    colHitSurface = true;
+                    break;
+                }
+                if (st == BlockProbeState::Unreadable) colUnreadable = true;
+            }
+        }
+        if (!colHitSurface) {
+            for (int y : kDeepYs) {
+                const auto st = probeBlockState(gGetBlock(region, {wx, y, wz}), air);
+                if (st == BlockProbeState::Solid) {
+                    if (y > -55) ++sample.surfaceHits;
+                    else ++sample.deepOnlyHits;
+                    break;
+                }
+                if (st == BlockProbeState::Unreadable) colUnreadable = true;
+            }
+            if (colUnreadable) {
+                ++sample.unreadableHits;
             }
         }
     }
-    return false;
+
+    // Track actual decoded names (NOT cached air-hint pointer hits!) and use a dominance ratio
+    // so a stray accidental ASCII match can never blind pointer fallback when struct offsets shift.
+    const uint64_t unreadTotal  = gUnreadableNameCountStat.load(std::memory_order_relaxed);
+    const uint64_t decodedTotal = gDecodedNameCountStat.load(std::memory_order_relaxed);
+    const bool fallback = shouldActivatePointerFallback(decodedTotal, unreadTotal);
+    gPointerFallbackActive.store(fallback, std::memory_order_relaxed);
+
+    return classifyChunkTerrainProbe(sample, fallback);
 }
 
 // Fast top-down + binary-refinement surface probe for one (wx, wz) column.
@@ -657,32 +851,42 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
             int topY = findSurfaceY(region, air, wx, wz, minY, maxY, hintY);
             if (topY < minY) continue;
 
-            // Skip up to 8 layers of surface clutter (flowers, tall grass, snow layers, fences, etc.)
+            // Skip up to 8 layers of surface clutter (flowers, tall grass, snow layers, fences, glass, etc.)
+            // Single decode per block via probeBlockState(outName) eliminates double readHashedBlockName overhead.
             std::string name;
             ClassifiedBlock cls{};
             for (int skip = 0; skip < 8 && topY >= minY; ++skip) {
                 const void* topBlock = gGetBlock(region, {wx, topY, wz});
-                if (isAirOrNullBlock(topBlock, air)) { --topY; continue; }
-                name = readHashedBlockName(topBlock);
+                name.clear();
+                if (probeBlockState(topBlock, air, &name) != BlockProbeState::Solid) {
+                    --topY;
+                    continue;
+                }
                 if (name.empty() || isNonTerrainClutterName(name)) {
                     --topY;
                     continue;
                 }
                 cls = classifyBedrockBlockName(name);
-                if (cls.material == BlockMaterialClass::Air) {
+                if (cls.material == BlockMaterialClass::Air ||
+                    (cls.flags & kDataFlagUnknownBlock) != 0) {
                     --topY;
                     continue;
                 }
                 break;
             }
-            if (topY < minY || cls.material == BlockMaterialClass::Air) continue;
+            if (topY < minY || cls.material == BlockMaterialClass::Air ||
+                (cls.flags & kDataFlagUnknownBlock) != 0) {
+                continue;
+            }
             hintY = topY;
             ++solidCols;
 
-            // Subtle deterministic voxel grain + step-2 quantization preserves crisp real-chunk detail.
-            uint32_t gh = (static_cast<uint32_t>(wx) * 374761393u) ^ (static_cast<uint32_t>(wz) * 668265263u);
+            // Crisp 2x2 patch grain matching distant worldgen LOD0 (replaces coarse 4x4 slabs).
+            const int gx = (wx >= 0) ? (wx / 2) : ((wx - 1) / 2);
+            const int gz = (wz >= 0) ? (wz / 2) : ((wz - 1) / 2);
+            uint32_t gh = (static_cast<uint32_t>(gx) * 374761393u) ^ (static_cast<uint32_t>(gz) * 668265263u);
             gh = (gh ^ (gh >> 13)) * 1274126177u;
-            const int grain = static_cast<int>((gh >> 16) % 9u) - 4;
+            const int grain = static_cast<int>((gh >> 16) % 7u) - 3;
             const float hMul = std::clamp(0.96f + static_cast<float>(topY - 64) * 0.0012f, 0.92f, 1.06f);
             const uint8_t cr = static_cast<uint8_t>(std::clamp(((static_cast<int>(cls.r * hMul) + grain) / 2) * 2, 0, 255));
             const uint8_t cg = static_cast<uint8_t>(std::clamp(((static_cast<int>(cls.g * hMul) + grain) / 2) * 2, 0, 255));
@@ -695,11 +899,19 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                 section->hasWater = true;
                 int bedY = topY - 1;
                 int depth = 1;
+                ClassifiedBlock bedCls{112, 122, 108, BlockMaterialClass::OpaqueSolid, 0};
+                std::string bname;
                 for (; depth < 16 && bedY > minY; ++depth, --bedY) {
                     const void* below = gGetBlock(region, {wx, bedY, wz});
-                    if (isAirOrNullBlock(below, air)) continue;
-                    const std::string bname = readHashedBlockName(below);
+                    bname.clear();
+                    if (probeBlockState(below, air, &bname) != BlockProbeState::Solid) continue;
                     if (bname.find("water") == std::string::npos && !isNonTerrainClutterName(bname)) {
+                        const auto cand = classifyBedrockBlockName(bname);
+                        if (cand.material == BlockMaterialClass::Air ||
+                            (cand.flags & kDataFlagUnknownBlock) != 0) {
+                            continue;
+                        }
+                        bedCls = cand;
                         break;
                     }
                 }
@@ -711,18 +923,23 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
 
                 const int bedTop = std::min(topY - 1, std::max(minY, bedY));
                 const int bedSpan = std::max(1, bedTop - minY + 1);
-                col.spans.push_back(FullDataPoint::make(84, 92, 92, minY, bedSpan, BlockMaterialClass::OpaqueSolid, 0, 10, 0));
+                col.spans.push_back(FullDataPoint::make(bedCls.r, bedCls.g, bedCls.b, minY, bedSpan, BlockMaterialClass::OpaqueSolid, 0, 10, 0));
             } else if (cls.material == BlockMaterialClass::Foliage) {
                 // Separate floating leaf crown from the solid ground floor underneath.
                 int leafBot = topY;
                 int floorY = topY - 1;
                 bool foundFloor = false;
-                for (int stepY = 1; stepY <= 26 && floorY > minY; ++stepY, --floorY) {
+                std::string bname;
+                for (int stepY = 1; stepY <= 36 && floorY > minY; ++stepY, --floorY) {
                     const void* below = gGetBlock(region, {wx, floorY, wz});
-                    if (isAirOrNullBlock(below, air)) continue;
-                    const std::string bname = readHashedBlockName(below);
+                    bname.clear();
+                    if (probeBlockState(below, air, &bname) != BlockProbeState::Solid) continue;
                     if (bname.empty() || isNonTerrainClutterName(bname)) continue;
                     const auto bcls = classifyBedrockBlockName(bname);
+                    if (bcls.material == BlockMaterialClass::Air ||
+                        (bcls.flags & kDataFlagUnknownBlock) != 0) {
+                        continue;
+                    }
                     if (bcls.material == BlockMaterialClass::Foliage) {
                         leafBot = floorY;
                         continue;
@@ -742,15 +959,11 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                     }
                 }
                 if (!foundFloor) {
-                    // Never turn an overhanging/floating canopy into a solid column spike down to -64.
+                    // Emit just the leaf crown without fabricating a fake grass pillar down to Y=63.
                     const int crownBot = std::max(minY + 4, leafBot);
                     const int crownSpan = std::max(1, topY - crownBot + 1);
                     col.spans.push_back(FullDataPoint::make(cr, cg, cb, crownBot, crownSpan,
                                                             BlockMaterialClass::Foliage, 0, 15, cls.flags));
-                    const int estFloorY = std::clamp(crownBot - 4, minY + 1, 63);
-                    const int floorSpan = std::max(2, estFloorY - minY + 1);
-                    col.spans.push_back(FullDataPoint::make(104, 140, 68, minY, floorSpan,
-                                                            BlockMaterialClass::OpaqueSolid, 0, 12, kDataFlagGrassSide));
                 }
             } else {
                 const int spanH = std::max(2, topY - minY + 1);
@@ -923,68 +1136,148 @@ void passiveScanChunkForStructures(void* region, const void* air, int cx, int cz
 void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
     if (!gGetChunk || !isValidPtr(region)) return;
     std::unordered_set<ChunkKey, ChunkKeyHash> fresh;
-    fresh.reserve(1024);
+    fresh.reserve(2048);
     LoadedChunkGrid freshGrid{};
     freshGrid.reset(pcx, pcz);
 
     const bool strictCheck = gStrictChunkSolidCheck.load(std::memory_order_relaxed);
     const void* air = strictCheck ? probeAirHint(region, pcx * 16 + 8, 319, pcz * 16 + 8) : nullptr;
     const float fogEnd = gLastVanillaFogEnd.load(std::memory_order_relaxed);
-    const int fogChunks = std::clamp(static_cast<int>(std::ceil(fogEnd / 16.0f)) + 1, 6, 20);
-    const int scanRadius = fogChunks;
+    // Always scan at least 16 chunks (256 blocks) so real chunks at r=9..16 are never missed
+    // when SetupFogPlayer hasn't reported the full vanilla render distance yet.
+    const int fogChunks = std::clamp(static_cast<int>(std::ceil(fogEnd / 16.0f)) + 2, 16, LoadedChunkGrid::kRadius);
+    const int observedR = gObservedMaxChunkRadius.load(std::memory_order_relaxed);
+    const int scanRadius = std::clamp(std::max(fogChunks, observedR + 1), 16, LoadedChunkGrid::kRadius);
+    const float maxRadiusChunksF = static_cast<float>(scanRadius) + 0.5f;
+    const int maxRadiusSq = static_cast<int>(std::floor(maxRadiusChunksF * maxRadiusChunksF));
     const uint64_t retryInterval = static_cast<uint64_t>(std::max(10, gEmptyChunkRetryTicks.load(std::memory_order_relaxed)));
+    // Zero delay for nearby chunks (r <= 6, 96 blocks) so real blocks never clip with LOD;
+    // brief 2-tick grace period at far border lets RenderDragon upload newly streamed meshes.
+    constexpr uint64_t kSettleTicks = 2ULL;
+    constexpr int      kImmediateMaskRadius = 10;
 
     int maxChunkR = 0;
-    int probeBudget = 24; // Cap per-refresh full sparse probes so moving chunks never stutter FPS.
-    for (int dx = -scanRadius; dx <= scanRadius; ++dx) {
-        for (int dz = -scanRadius; dz <= scanRadius; ++dz) {
-            const ChunkKey key{pcx + dx, pcz + dz};
-            if (!isValidPtr(gGetChunk(region, {key.x, key.z}))) continue;
+    const bool firstBuild = !gHasValidLoadedGrid.load(std::memory_order_relaxed);
+    int probeBudget = firstBuild ? 512 : 160;
+    uint32_t emptySkipped = 0;
+    uint32_t verifiedCount = 0;
+    bool pointerFallback = shouldActivatePointerFallback(
+        gDecodedNameCountStat.load(std::memory_order_relaxed),
+        gUnreadableNameCountStat.load(std::memory_order_relaxed));
+    gPointerFallbackActive.store(pointerFallback, std::memory_order_relaxed);
 
-            if (strictCheck) {
-                bool verified = false;
-                bool allowProbe = true;
-                {
+    for (int r = 0; r <= scanRadius; ++r) {
+        for (int dx = -r; dx <= r; ++dx) {
+            for (int dz = -r; dz <= r; ++dz) {
+                if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
+                if (dx * dx + dz * dz > maxRadiusSq) continue;
+                const ChunkKey key{pcx + dx, pcz + dz};
+                void* chunkPtr = gGetChunk(region, {key.x, key.z});
+                if (!isValidPtr(chunkPtr)) {
                     std::lock_guard<std::mutex> cLock(gCaptureMutex);
-                    if (gVerifiedChunks.find(key) != gVerifiedChunks.end()) {
-                        verified = true;
-                    } else {
-                        auto pe = gLastEmptyProbeTick.find(key);
-                        if (pe != gLastEmptyProbeTick.end() && (tick - pe->second) < retryInterval) {
-                            allowProbe = false;
-                        }
-                    }
-                }
-                if (!verified && allowProbe && probeBudget > 0) {
-                    --probeBudget;
-                    if (probeChunkHasRealTerrain(region, air, key.x, key.z)) {
-                        std::lock_guard<std::mutex> cLock(gCaptureMutex);
-                        gVerifiedChunks.insert(key);
-                        gLastEmptyProbeTick.erase(key);
-                        verified = true;
-                    } else {
-                        std::lock_guard<std::mutex> cLock(gCaptureMutex);
-                        gLastEmptyProbeTick[key] = tick;
-                    }
-                }
-                if (!verified) {
-                    // Empty placeholder chunk — do NOT mark as loaded so LOD stays visible!
+                    gVerifiedChunks.erase(key);
+                    gLastEmptyProbeTick.erase(key);
                     continue;
                 }
-            }
+                const uintptr_t ptrVal = reinterpret_cast<uintptr_t>(chunkPtr);
 
-            fresh.insert(key);
-            freshGrid.mark(key.x, key.z);
-            const int r = std::max(std::abs(dx), std::abs(dz));
-            if (r > maxChunkR) maxChunkR = r;
+                if (strictCheck && !pointerFallback) {
+                    bool verified = false;
+                    bool settled = false;
+                    bool allowProbe = true;
+                    {
+                        std::lock_guard<std::mutex> cLock(gCaptureMutex);
+                        auto vIt = gVerifiedChunks.find(key);
+                        if (vIt != gVerifiedChunks.end()) {
+                            if (vIt->second.chunkPtr == 0 || vIt->second.chunkPtr == ptrVal) {
+                                vIt->second.chunkPtr = ptrVal;
+                                verified = true;
+                                settled = (r <= kImmediateMaskRadius) || ((tick >= vIt->second.tick) && ((tick - vIt->second.tick) >= kSettleTicks));
+                            } else {
+                                gVerifiedChunks.erase(vIt);
+                            }
+                        }
+                        if (!verified) {
+                            auto capIt = gCapturedStateByChunk.find(key);
+                            if (capIt != gCapturedStateByChunk.end() && capIt->second.hasTerrain) {
+                                gVerifiedChunks[key] = {tick, ptrVal};
+                                gLastEmptyProbeTick.erase(key);
+                                verified = true;
+                                settled = true;
+                            } else {
+                                auto pe = gLastEmptyProbeTick.find(key);
+                                if (pe != gLastEmptyProbeTick.end() && (tick - pe->second) < retryInterval) {
+                                    allowProbe = false;
+                                }
+                            }
+                        }
+                    }
+                    if (!verified && allowProbe && (probeBudget > 0 || r <= kImmediateMaskRadius)) {
+                        if (probeBudget > 0) --probeBudget;
+                        if (probeChunkHasRealTerrain(region, air, key.x, key.z)) {
+                            std::lock_guard<std::mutex> cLock(gCaptureMutex);
+                            gVerifiedChunks[key] = {tick, ptrVal};
+                            gLastEmptyProbeTick.erase(key);
+                            verified = true;
+                            settled = (r <= kImmediateMaskRadius);
+                        } else {
+                            std::lock_guard<std::mutex> cLock(gCaptureMutex);
+                            gLastEmptyProbeTick[key] = tick;
+                        }
+                        pointerFallback = gPointerFallbackActive.load(std::memory_order_relaxed);
+                    }
+                    if (!pointerFallback && (!verified || !settled)) {
+                        if (!verified) ++emptySkipped;
+                        freshGrid.markRaw(key.x, key.z);
+                        continue;
+                    }
+                }
+
+                fresh.insert(key);
+                freshGrid.mark(key.x, key.z);
+                ++verifiedCount;
+                if (r > maxChunkR) maxChunkR = r;
+            }
         }
     }
-    if (maxChunkR > 0) {
-        gLoadedVanillaRadiusBlocks.store(static_cast<float>((maxChunkR + 1) * 16), std::memory_order_relaxed);
+
+    // Periodically purge stale verified entries far outside the current vanilla radius.
+    if ((tick % 64) == 0) {
+        const int purgeDist = scanRadius + 6;
+        std::lock_guard<std::mutex> cLock(gCaptureMutex);
+        for (auto it = gVerifiedChunks.begin(); it != gVerifiedChunks.end(); ) {
+            if (std::abs(it->first.x - pcx) > purgeDist || std::abs(it->first.z - pcz) > purgeDist) {
+                it = gVerifiedChunks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = gLastEmptyProbeTick.begin(); it != gLastEmptyProbeTick.end(); ) {
+            if (std::abs(it->first.x - pcx) > purgeDist || std::abs(it->first.z - pcz) > purgeDist) {
+                it = gLastEmptyProbeTick.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
-    std::lock_guard<std::mutex> lock(gLoadedChunksMutex);
-    gLoadedVanillaChunks.swap(fresh);
-    gLoadedChunkGrid = freshGrid;
+
+    gLastRefreshTick.store(tick, std::memory_order_relaxed);
+    gLastRefreshPCX.store(pcx, std::memory_order_relaxed);
+    gLastRefreshPCZ.store(pcz, std::memory_order_relaxed);
+    gVerifiedChunkCountStat.store(verifiedCount, std::memory_order_relaxed);
+    gEmptyChunksSkippedStat.store(emptySkipped, std::memory_order_relaxed);
+    gScanRadiusChunksStat.store(static_cast<uint32_t>(scanRadius), std::memory_order_relaxed);
+    if (maxChunkR > 0) {
+        gObservedMaxChunkRadius.store(std::clamp(maxChunkR, 12, LoadedChunkGrid::kRadius), std::memory_order_relaxed);
+        gLoadedVanillaRadiusBlocks.store(static_cast<float>(maxChunkR * 16), std::memory_order_relaxed);
+    }
+    const bool nowValid = freshGrid.valid;
+    {
+        std::lock_guard<std::mutex> lock(gLoadedChunksMutex);
+        gLoadedVanillaChunks.swap(fresh);
+        gLoadedChunkGrid = freshGrid;
+    }
+    gHasValidLoadedGrid.store(nowValid, std::memory_order_relaxed);
 }
 
 void updateCameraStateFromPlayer(void* player, Vec3Raw& outPos) {
@@ -994,7 +1287,8 @@ void updateCameraStateFromPlayer(void* player, Vec3Raw& outPos) {
         const float* rot = reinterpret_cast<const float*>(rotComp);
         const float pitchDeg = rot[0];
         const float yawDeg   = rot[1];
-        if (std::isfinite(pitchDeg) && std::isfinite(yawDeg)) {
+        if (std::isfinite(pitchDeg) && std::isfinite(yawDeg) &&
+            std::fabs(pitchDeg) <= 95.0f && std::fabs(yawDeg) <= 100000.0f) {
             constexpr float kDegToRad = 3.1415926535f / 180.0f;
             const float pitchRad = pitchDeg * kDegToRad;
             const float yawRad   = yawDeg * kDegToRad;
@@ -1025,20 +1319,57 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
 
     updateCameraStateFromPlayer(player, const_cast<Vec3Raw&>(pos));
 
-    // Only run heavier BlockSource queries every 3rd tick (~20 Hz) to keep frame times crisp.
-    if ((tick % 3) != 0) return;
+    const int pcx = static_cast<int>(std::floor(pos.x / 16.0f));
+    const int pcz = static_cast<int>(std::floor(pos.z / 16.0f));
 
+    const bool movedChunk = (pcx != gLastRefreshPCX.load(std::memory_order_relaxed)) ||
+                            (pcz != gLastRefreshPCZ.load(std::memory_order_relaxed));
+    const uint64_t lastRef = gLastRefreshTick.load(std::memory_order_relaxed);
+    const bool needMaskRefresh = !gHasValidLoadedGrid.load(std::memory_order_relaxed) ||
+                                 movedChunk || (tick < lastRef) || ((tick - lastRef) >= 8ULL);
+
+    // Refresh the loaded-vanilla-chunk bitmap immediately on chunk crossing or every ~8 ticks
+    // to balance instant real-chunk masking against main-thread CPU cost.
+    if (!needMaskRefresh && (tick % 3) != 0) return;
+
+    void* dimPtr = *reinterpret_cast<void* const*>(pbytes + Offsets::Actor_Dimension);
     void* region = gGetRegion ? gGetRegion(clientInstance) : nullptr;
-    if (!isValidPtr(region)) {
-        void* dim = *reinterpret_cast<void* const*>(pbytes + Offsets::Actor_Dimension);
-        if (isValidPtr(dim)) {
-            region = *reinterpret_cast<void* const*>(static_cast<const std::byte*>(dim) + Offsets::Dimension_BlockSource);
-        }
+    if (!isValidPtr(region) && isValidPtr(dimPtr)) {
+        region = *reinterpret_cast<void* const*>(static_cast<const std::byte*>(dimPtr) + Offsets::Dimension_BlockSource);
     }
     if (!isValidPtr(region)) return;
 
-    const int pcx = static_cast<int>(std::floor(pos.x / 16.0f));
-    const int pcz = static_cast<int>(std::floor(pos.z / 16.0f));
+    // One-time read-only runtime vtable offset probe for Dimension & BlockSource diagnostics.
+    if (!gVtableDiagLogged.exchange(true, std::memory_order_relaxed)) {
+        auto logVtableOff = [](const char* label, void* obj) {
+            if (!isValidPtr(obj)) return;
+            void* vtbl = *reinterpret_cast<void* const*>(obj);
+            Dl_info info{};
+            if (isValidPtr(vtbl) && dladdr(vtbl, &info) && info.dli_fbase) {
+                const uintptr_t rel = reinterpret_cast<uintptr_t>(vtbl) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+                std::ostringstream os;
+                os << "[probe] " << label << " vtable=0x" << std::hex << rel
+                   << " (lib=" << (info.dli_fname ? info.dli_fname : "?") << ")";
+                BedrockHooks::instance().appendDiagLog(os.str());
+            }
+        };
+        logVtableOff("Dimension", dimPtr);
+        logVtableOff("BlockSource", region);
+    }
+
+    // Sample the block under player feet periodically so bedrock_lod.log immediately exposes any
+    // BlockType / HashedString struct offset shift in Minecraft 1.26.71.1.
+    if ((tick % 120 == 0) || !gAirHintReadyStat.load(std::memory_order_relaxed)) {
+        const int bx = static_cast<int>(std::floor(pos.x));
+        const int by = std::clamp(static_cast<int>(std::floor(pos.y)) - 1, -64, 319);
+        const int bz = static_cast<int>(std::floor(pos.z));
+        const void* feetBlk = gGetBlock(region, {bx, by, bz});
+        const std::string feetName = readHashedBlockName(feetBlk);
+        if (!feetName.empty()) {
+            std::lock_guard<std::mutex> sl(gSampleNameMutex);
+            gLastSampleBlockName = feetName;
+        }
+    }
 
     // Poll current Bedrock dimension (0=Overworld, 1=Nether, 2=End) every ~1s.
     if (gGetDimensionId && (tick % 24 == 0)) {
@@ -1051,18 +1382,19 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
         }
     }
 
-    // Refresh exact loaded-vanilla-chunk bitmap every 8 ticks (~0.4s) so fast flying/movement never overlaps.
-    if ((tick % 8 == 0) || !gLoadedChunkGrid.valid) {
+    if (needMaskRefresh) {
         refreshLoadedVanillaChunks(region, pcx, pcz, tick);
     }
 
+    if ((tick % 3) != 0) return;
     if (!gChunkCaptureEnabled.load(std::memory_order_relaxed) || !gChunkSectionCb) return;
 
     const int budget = std::max(1, gCaptureBudgetPerTick.load(std::memory_order_relaxed));
     const uint64_t retryInterval = static_cast<uint64_t>(std::max(10, gEmptyChunkRetryTicks.load(std::memory_order_relaxed)));
     int scanned = 0;
+    bool didStructureScanThisTick = false;
     std::lock_guard<std::mutex> lock(gCaptureMutex);
-    const int maxR = std::clamp(static_cast<int>(gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed) / 16.0f) + 1, 6, 22);
+    const int maxR = std::clamp(static_cast<int>(gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed) / 16.0f) + 1, 8, LoadedChunkGrid::kRadius);
     // Scan NEAREST-FIRST (r = 0 -> maxR) so chunks closest to the player capture full 1x1 detail immediately!
     for (int r = 0; r <= maxR && scanned < budget; ++r) {
         for (int dx = -r; dx <= r && scanned < budget; ++dx) {
@@ -1074,23 +1406,24 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
                     const uint64_t cooldown = it->second.hasTerrain ? 1200ULL : retryInterval;
                     if ((tick - it->second.lastTick) < cooldown) continue;
                 }
-                if (gGetChunk && !isValidPtr(gGetChunk(region, {key.x, key.z}))) {
+                void* chunkPtr = gGetChunk ? gGetChunk(region, {key.x, key.z}) : nullptr;
+                if (gGetChunk && !isValidPtr(chunkPtr)) {
                     continue;
                 }
                 auto section = captureChunkColumns(region, key.x, key.z);
                 ++scanned;
                 if (section) {
                     gCapturedStateByChunk[key] = {tick, true};
-                    gVerifiedChunks.insert(key);
+                    gVerifiedChunks[key] = {tick, reinterpret_cast<uintptr_t>(chunkPtr)};
                     gCapturedChunkCount.fetch_add(1, std::memory_order_relaxed);
-                    if (gStructureScanEnabled.load(std::memory_order_relaxed)) {
+                    if (!didStructureScanThisTick && r <= 10 && gStructureScanEnabled.load(std::memory_order_relaxed)) {
+                        didStructureScanThisTick = true;
                         const void* air = probeAirHint(region, key.x * 16 + 8, 319, key.z * 16 + 8);
                         const int avgY = std::clamp((section->minY + section->maxY) / 2, 32, 140);
                         passiveScanChunkForStructures(region, air, key.x, key.z, section->maxY > 40 ? section->maxY : avgY);
                     }
                     gChunkSectionCb(std::move(section));
                 } else {
-                    // Empty / unpopulated chunk: retry rapidly instead of waiting 1200 ticks!
                     gCapturedStateByChunk[key] = {tick, false};
                 }
             }
@@ -1167,17 +1500,22 @@ void hook_setupFogPlayer(void* levelRendererPlayer, void* screenContext, float a
     float* fogMax   = reinterpret_cast<float*>(base + Offsets::LRP_CurrentFogDensityMax);
 
     const float targetEnd = static_cast<float>(gLodMaxDistBlocks.load(std::memory_order_relaxed));
-    if (std::isfinite(*fogStart) && *fogStart > 8.0f && *fogStart < targetEnd * 0.65f) {
-        gLastVanillaFogStart.store(*fogStart, std::memory_order_relaxed);
-    }
-    if (std::isfinite(*fogEnd) && *fogEnd > 16.0f && *fogEnd < targetEnd * 0.85f) {
+    const float lastInjected = gLastInjectedFogEnd.load(std::memory_order_relaxed);
+    const bool matchesInjected = (lastInjected > 16.0f && std::fabs(*fogEnd - lastInjected) < 1.0f);
+    if (!matchesInjected && std::isfinite(*fogEnd) && *fogEnd > 16.0f) {
         gLastVanillaFogEnd.store(*fogEnd, std::memory_order_relaxed);
+        if (std::isfinite(*fogStart) && *fogStart > 8.0f && *fogStart < *fogEnd) {
+            gLastVanillaFogStart.store(*fogStart, std::memory_order_relaxed);
+        }
     }
 
     if (gFogOverrideEnabled.load(std::memory_order_relaxed)) {
         *fogStart = std::max(*fogStart, targetEnd * 0.78f);
         *fogEnd   = std::max(*fogEnd,   targetEnd * 1.15f);
         *fogMax   = 0.0f;
+        gLastInjectedFogEnd.store(*fogEnd, std::memory_order_relaxed);
+    } else {
+        gLastInjectedFogEnd.store(0.0f, std::memory_order_relaxed);
     }
 }
 
@@ -1249,7 +1587,39 @@ void BedrockHooks::resetCapturedHistory() noexcept {
     gLastEmptyProbeTick.clear();
     gScannedStructureChunks.clear();
     gCachedAirBlock.store(nullptr, std::memory_order_relaxed);
+    gAirHintReadyStat.store(false, std::memory_order_relaxed);
+    gUnreadableNameCountStat.store(0, std::memory_order_relaxed);
+    gDecodedNameCountStat.store(0, std::memory_order_relaxed);
+    gPointerFallbackActive.store(false, std::memory_order_relaxed);
+    gObservedMaxChunkRadius.store(16, std::memory_order_relaxed);
+    gScanRadiusChunksStat.store(0, std::memory_order_relaxed);
+    gLastRefreshTick.store(0, std::memory_order_relaxed);
+    gLastRefreshPCX.store(0x7FFFFFFF, std::memory_order_relaxed);
+    gLastRefreshPCZ.store(0x7FFFFFFF, std::memory_order_relaxed);
+    gHasValidLoadedGrid.store(false, std::memory_order_relaxed);
 #endif
+}
+
+ChunkMaskStats BedrockHooks::chunkMaskStats() noexcept {
+    ChunkMaskStats s{};
+    {
+        std::lock_guard<std::mutex> lock(gLoadedChunksMutex);
+        s.loadedMasked = static_cast<uint32_t>(gLoadedVanillaChunks.size());
+    }
+    s.verifiedChunks        = gVerifiedChunkCountStat.load(std::memory_order_relaxed);
+    s.emptyChunksSkipped    = gEmptyChunksSkippedStat.load(std::memory_order_relaxed);
+    s.scanRadiusChunks      = gScanRadiusChunksStat.load(std::memory_order_relaxed);
+    s.decodedNameCount      = gDecodedNameCountStat.load(std::memory_order_relaxed);
+    s.unreadableNameCount   = gUnreadableNameCountStat.load(std::memory_order_relaxed);
+    s.worldgenHookCalls     = gWorldgenHookCallsStat.load(std::memory_order_relaxed);
+    s.chunkSourceHookCalls  = gChunkSourceHookCallsStat.load(std::memory_order_relaxed);
+    s.airHintReady          = gAirHintReadyStat.load(std::memory_order_relaxed);
+    s.pointerFallbackActive = gPointerFallbackActive.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> sl(gSampleNameMutex);
+        s.sampleBlockName = gLastSampleBlockName;
+    }
+    return s;
 }
 
 HookProfile BedrockHooks::defaultProfile() {
@@ -1269,8 +1639,6 @@ HookProfile BedrockHooks::defaultProfile() {
     p.tessellatorVertexOffset = -32;
     p.renderMeshImmediately2Signature =
         "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? D1 57 D0 3B D5 F6 03 00 AA E0 03 01 AA ? ? ? F9 F4 03 03 AA F5 03 02 AA";
-    p.clientInstanceVtableSignature =
-        "? ? ? ? ? ? ? 91 FC 03 13 AA ? ? ? 91 ? ? ? 91 68 02 00 F9 69 AA 01 A9 ? ? ? 91 ? ? ? 91 69 2A 06 A9";
     p.clientInstanceUpdateSignature =
         "59 D0 3B D5 ? ? ? 52 F5 03 02 2A 28 17 40 F9 F4 03 01 2A F3 03 00 AA";
     p.clientInstanceUpdateOffset = -36;
@@ -1327,7 +1695,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.2.3 diagnostics (target: MC 1.26.71 / 26.71 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
@@ -1390,25 +1758,15 @@ void BedrockHooks::uninstall() {
     unhookOne(gRenderLevelTarget,  hook_renderLevel);
     unhookOne(gSetupFogTarget,     hook_setupFogPlayer);
     unhookOne(gClientUpdateTarget, hook_clientUpdate);
-#if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
-    if (gClientUpdateVtableSlot && gOrigClientUpdate) {
-        const long pageSize = ::sysconf(_SC_PAGESIZE);
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(gClientUpdateVtableSlot);
-        if (pageSize > 0) {
-            void* page = reinterpret_cast<void*>(addr - addr % static_cast<uintptr_t>(pageSize));
-            if (::mprotect(page, static_cast<size_t>(pageSize), PROT_READ | PROT_WRITE) == 0) {
-                __atomic_store_n(gClientUpdateVtableSlot, gOrigClientUpdate, __ATOMIC_RELEASE);
-                ::mprotect(page, static_cast<size_t>(pageSize), PROT_READ);
-            }
-        }
-        gClientUpdateVtableSlot = nullptr;
-    }
-#endif
+    unhookOne(gWorldgenTarget,     hook_overworldGenerator);
+    unhookOne(gChunkSourceTarget,  hook_chunkSourceLoadChunk);
     unhookOne(gEglSwapTarget,      hook_eglSwapBuffers);
 
     gOrigRenderLevel    = nullptr;
     gOrigSetupFog       = nullptr;
     gOrigClientUpdate   = nullptr;
+    gOrigWorldgenFn     = nullptr;
+    gOrigChunkSourceFn  = nullptr;
     gOrigEglSwapBuffers = nullptr;
     gGetLocalPlayer     = nullptr;
     gGetRegion          = nullptr;
@@ -1429,6 +1787,8 @@ void BedrockHooks::uninstall() {
         gLoadedVanillaChunks.clear();
         gLoadedChunkGrid.reset(0, 0);
     }
+    gHasValidLoadedGrid.store(false, std::memory_order_relaxed);
+    gPointerFallbackActive.store(false, std::memory_order_relaxed);
     mStatus = {};
     mInstalled = false;
 }
@@ -1456,17 +1816,21 @@ bool BedrockHooks::loadMatchingProfile(const std::string& path, HookProfile& out
     overrideStr("tessellator_color_signature",       outProfile.tessellatorColorSignature);
     overrideStr("tessellator_vertex_signature",      outProfile.tessellatorVertexSignature);
     overrideStr("render_mesh_immediately2_signature",outProfile.renderMeshImmediately2Signature);
-    overrideStr("client_instance_vtable_signature",  outProfile.clientInstanceVtableSignature);
     overrideStr("client_instance_update_signature",  outProfile.clientInstanceUpdateSignature);
     overrideStr("client_get_local_player_signature", outProfile.clientInstanceGetLocalPlayerSignature);
     overrideStr("client_get_region_signature",       outProfile.clientInstanceGetRegionSignature);
     overrideStr("block_source_get_block_signature",        outProfile.blockSourceGetBlockSignature);
     overrideStr("block_source_get_chunk_signature",        outProfile.blockSourceGetChunkSignature);
-    overrideStr("block_source_get_dimension_id_signature", outProfile.blockSourceGetDimensionIdSignature);
-    overrideStr("client_instance_typeinfo",                outProfile.clientInstanceTypeInfo);
+    overrideStr("block_source_get_dimension_id_signature",  outProfile.blockSourceGetDimensionIdSignature);
+    overrideStr("overworld_generator_multinoise_signature", outProfile.overworldGeneratorMultinoiseSignature);
+    overrideStr("chunk_source_load_chunk_signature",        outProfile.chunkSourceLoadChunkSignature);
+    overrideStr("client_instance_typeinfo",                 outProfile.clientInstanceTypeInfo);
+    outProfile.blockBlockTypeOffset       = extractJsonIntField(json, "block_block_type_offset", outProfile.blockBlockTypeOffset);
+    outProfile.blockTypeNameInfoOffset    = extractJsonIntField(json, "block_type_name_info_offset", outProfile.blockTypeNameInfoOffset);
+    outProfile.nameInfoFullNameOffset     = extractJsonIntField(json, "name_info_full_name_offset", outProfile.nameInfoFullNameOffset);
+    outProfile.hashedStringStringOffset   = extractJsonIntField(json, "hashed_string_string_offset", outProfile.hashedStringStringOffset);
     outProfile.tessellatorVertexOffset    = extractJsonIntField(json, "tessellator_vertex_offset", outProfile.tessellatorVertexOffset);
     outProfile.clientInstanceUpdateOffset = extractJsonIntField(json, "client_instance_update_offset", outProfile.clientInstanceUpdateOffset);
-    outProfile.clientInstanceUpdateSlot = extractJsonIntField(json, "client_instance_update_slot", outProfile.clientInstanceUpdateSlot);
     outProfile.notes = extractJsonStringField(json, "notes");
     return true;
 }
@@ -1523,20 +1887,7 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
     mStatus.tessellatorReady = gTessFns.isComplete();
 
     if (mStatus.tessellatorReady) {
-        uintptr_t rlAddr = resolveSig("LevelRenderer::render", profile.renderLevelSignature);
-        // Another mod's inline hook (BedrockTools uses this same function) overwrites the first
-        // instructions, so the full pattern no longer matches. Retry without the first 16 bytes.
-        if (!rlAddr) {
-            size_t cut = 0;
-            for (int token = 0; token < 16 && cut != std::string::npos; ++token) {
-                cut = profile.renderLevelSignature.find(' ', cut);
-                if (cut != std::string::npos) ++cut;
-            }
-            if (cut != std::string::npos) {
-                rlAddr = resolveSig("LevelRenderer::render (already hooked by another mod)",
-                                    profile.renderLevelSignature.substr(cut), -16);
-            }
-        }
+        const uintptr_t rlAddr = resolveSig("LevelRenderer::render", profile.renderLevelSignature);
         if (rlAddr) {
             pl::memory::FuncPtr orig = nullptr;
             if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(rlAddr),
@@ -1582,103 +1933,101 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
         mStatus.chunkCaptureReady = (gGetLocalPlayer && gGetBlock);
 
         if (mStatus.chunkCaptureReady) {
-            auto formatHex = [](uintptr_t v) {
-                std::ostringstream h;
-                h << "0x" << std::hex << v;
-                return h.str();
-            };
-            auto resolveArm64AdrpAdd = [](uintptr_t addr) noexcept -> uintptr_t {
-                if (!addr) return 0;
-                uint32_t insns[2]{0, 0};
-                std::memcpy(insns, reinterpret_cast<const void*>(addr), sizeof(insns));
-                const uint32_t page = insns[0];
-                const uint32_t add  = insns[1];
-                const uint32_t reg  = page & 31u;
-                if ((page & 0x9F000000u) != 0x90000000u ||
-                    (add & 0xFFC00000u) != 0x91000000u ||
-                    ((add >> 5) & 31u) != reg ||
-                    (add & 31u) != reg) {
-                    return 0;
-                }
-                const int64_t imm = static_cast<int64_t>(((page >> 29) & 3u) | ((page >> 3) & 0x1FFFFCu));
-                const int64_t off = (imm >= 0x100000 ? imm - 0x200000 : imm) * 4096;
-                return static_cast<uintptr_t>(
-                    static_cast<intptr_t>(addr & ~uintptr_t{4095}) + off + ((add >> 10) & 4095u));
-            };
-            auto isRelroSlot = [](uintptr_t moduleAddr, uintptr_t slotAddr) noexcept -> bool {
-                Dl_info info{};
-                if (::dladdr(reinterpret_cast<const void*>(moduleAddr), &info) == 0 || !info.dli_fbase) {
-                    return false;
-                }
-                struct RelroQuery {
-                    uintptr_t base;
-                    uintptr_t slot;
-                } query{reinterpret_cast<uintptr_t>(info.dli_fbase), slotAddr};
-                return ::dl_iterate_phdr(
-                           [](dl_phdr_info* phdr, size_t, void* data) -> int {
-                               const auto* q = static_cast<const RelroQuery*>(data);
-                               if (phdr->dlpi_addr != q->base) return 0;
-                               for (size_t i = 0; i < phdr->dlpi_phnum; ++i) {
-                                   const auto& h = phdr->dlpi_phdr[i];
-                                   const uintptr_t start = q->base + h.p_vaddr;
-                                   if (h.p_type == PT_GNU_RELRO &&
-                                       h.p_memsz >= sizeof(ClientUpdateFn) &&
-                                       q->slot >= start &&
-                                       (q->slot - start) <= (h.p_memsz - sizeof(ClientUpdateFn))) {
-                                       return 1;
-                                   }
-                               }
-                               return 0;
-                           },
-                           &query) != 0;
-            };
-            const uintptr_t cuBody = profile.clientInstanceUpdateSignature.empty()
-                ? 0
-                : pl::memory::resolveSignature(profile.clientInstanceUpdateSignature, "libminecraftpe.so");
-            const uintptr_t cuAddr = cuBody
-                ? static_cast<uintptr_t>(static_cast<intptr_t>(cuBody) + profile.clientInstanceUpdateOffset)
-                : 0;
-            const uintptr_t vtableAddr = resolveArm64AdrpAdd(profile.clientInstanceVtableSignature.empty()
-                ? 0
-                : pl::memory::resolveSignature(profile.clientInstanceVtableSignature, "libminecraftpe.so"));
-
-            // 1. Preferred: swap one read-only vtable pointer, only if it points at the expected function.
-            if (vtableAddr && cuAddr && profile.clientInstanceUpdateSlot >= 0) {
-                const uintptr_t slotAddr =
-                    vtableAddr + static_cast<size_t>(profile.clientInstanceUpdateSlot) * sizeof(ClientUpdateFn);
-                if ((slotAddr % alignof(ClientUpdateFn)) == 0 && isRelroSlot(cuBody, slotAddr)) {
-                    auto* slot = reinterpret_cast<ClientUpdateFn*>(slotAddr);
-                    const ClientUpdateFn cur = *slot;
-                    const uintptr_t target = reinterpret_cast<uintptr_t>(cur);
-                    const long pageSize = ::sysconf(_SC_PAGESIZE);
-                    if (pageSize > 0 && (target == cuAddr || (target <= cuBody && cuBody - target <= 128))) {
-                        void* page = reinterpret_cast<void*>(slotAddr - slotAddr % static_cast<uintptr_t>(pageSize));
-                        if (::mprotect(page, static_cast<size_t>(pageSize), PROT_READ | PROT_WRITE) == 0) {
-                            gOrigClientUpdate = cur;  // set before the swap: the game thread may call at once
-                            __atomic_store_n(slot, &hook_clientUpdate, __ATOMIC_RELEASE);
-                            ::mprotect(page, static_cast<size_t>(pageSize), PROT_READ);
-                            gClientUpdateVtableSlot = slot;
-                            mStatus.clientUpdateHooked = true;
-                            mStatus.chunkCaptureHooked = true;
-                            appendDiagLog("[hook] ClientInstance::update: VTABLE_HOOKED at " + formatHex(slotAddr));
-                        }
-                    }
-                }
-            }
-
-            // 2. Fallback: inline hook at the signature match.
-            if (!mStatus.clientUpdateHooked && cuAddr) {
+            const uintptr_t cuAddr = resolveSig("ClientInstance::update",
+                                                profile.clientInstanceUpdateSignature,
+                                                profile.clientInstanceUpdateOffset);
+            if (cuAddr) {
                 pl::memory::FuncPtr orig = nullptr;
                 if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(cuAddr),
-                                            reinterpret_cast<pl::memory::FuncPtr>(hook_clientUpdate),
-                                            &orig) == 0) {
+                                     reinterpret_cast<pl::memory::FuncPtr>(hook_clientUpdate),
+                                     &orig) == 0) {
                     gClientUpdateTarget = reinterpret_cast<void*>(cuAddr);
                     gOrigClientUpdate   = reinterpret_cast<ClientUpdateFn>(orig);
                     mStatus.clientUpdateHooked = true;
                     mStatus.chunkCaptureHooked = true;
-                    appendDiagLog("[hook] ClientInstance::update: INLINE_HOOKED");
+                    appendDiagLog("[hook] ClientInstance::update: HOOKED (live 1x1 capture + vanilla chunk mask active)");
                 }
             }
+        }
+    }
+
+    gOffBlockBlockType.store(profile.blockBlockTypeOffset, std::memory_order_relaxed);
+    gOffBlockTypeNameInfo.store(profile.blockTypeNameInfoOffset, std::memory_order_relaxed);
+    gOffNameInfoFullName.store(profile.nameInfoFullNameOffset, std::memory_order_relaxed);
+    gOffHashedStringString.store(profile.hashedStringStringOffset, std::memory_order_relaxed);
+
+    // Safe optional native worldgen hook discovery:
+    // 1. Probe exported symbols via dlsym (works on unstripped/BDS-symbol builds; safe no-op on stripped retail APKs).
+    // 2. If user/profile supplies verified ARM64 signatures in hook_profiles.json, install real pass-through hooks.
+    mStatus.worldgenSymbolProbed = true;
+    void* mcHandle = dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_LAZY);
+    auto probeExportedSym = [&](const char* const* names) -> uintptr_t {
+        for (const char* const* p = names; *p; ++p) {
+            void* s = dlsym(RTLD_DEFAULT, *p);
+            if (!s && mcHandle) s = dlsym(mcHandle, *p);
+            if (s) {
+                appendDiagLog(std::string("[sym] Found exported symbol: ") + *p);
+                return reinterpret_cast<uintptr_t>(s);
+            }
+        }
+        return 0;
+    };
+
+    static constexpr const char* kWorldgenSyms[] = {
+        "_ZN28OverworldGeneratorMultinoise14prepareHeightsER10LevelChunkR11BlockVolumeRK10BiomeAreaR8ChunkPos",
+        "_ZN28OverworldGeneratorMultinoise9loadChunkER10LevelChunkb",
+        "_ZN18OverworldGenerator9loadChunkER10LevelChunkb",
+        nullptr
+    };
+    static constexpr const char* kChunkSourceSyms[] = {
+        "_ZN11ChunkSource9loadChunkER10LevelChunkb",
+        "_ZN11ChunkSource16getOrLoadChunkER8ChunkPosNS_8LoadModeEb",
+        nullptr
+    };
+
+    uintptr_t wgAddr = 0;
+    if (!profile.overworldGeneratorMultinoiseSignature.empty()) {
+        wgAddr = resolveSig("OverworldGeneratorMultinoise (optional)", profile.overworldGeneratorMultinoiseSignature);
+    }
+    if (!wgAddr) {
+        wgAddr = probeExportedSym(kWorldgenSyms);
+    }
+    if (wgAddr) {
+        pl::memory::FuncPtr orig = nullptr;
+        if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(wgAddr),
+                             reinterpret_cast<pl::memory::FuncPtr>(hook_overworldGenerator),
+                             &orig) == 0) {
+            gWorldgenTarget = reinterpret_cast<void*>(wgAddr);
+            gOrigWorldgenFn = reinterpret_cast<GenericPassFn>(orig);
+            mStatus.worldgenHooked = true;
+            mStatus.worldgenHookMode = "native_hook_active";
+            appendDiagLog("[hook] OverworldGeneratorMultinoise: HOOKED");
+        } else {
+            appendDiagLog("[hook] OverworldGeneratorMultinoise: pl::memory::hook FAILED");
+        }
+    } else {
+        mStatus.worldgenHookMode = "fallback_cubiomes_26_4";
+        appendDiagLog("[worldgen] libminecraftpe.so is stripped of OverworldGeneratorMultinoise symbols; supply a verified ARM64 signature in hook_profiles.json to hook directly (using LevelDB save reader + cubiomes MC_26_4 fallback).");
+    }
+
+    uintptr_t csAddr = 0;
+    if (!profile.chunkSourceLoadChunkSignature.empty()) {
+        csAddr = resolveSig("ChunkSource::loadChunk (optional)", profile.chunkSourceLoadChunkSignature);
+    }
+    if (!csAddr) {
+        csAddr = probeExportedSym(kChunkSourceSyms);
+    }
+    if (csAddr) {
+        pl::memory::FuncPtr orig = nullptr;
+        if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(csAddr),
+                             reinterpret_cast<pl::memory::FuncPtr>(hook_chunkSourceLoadChunk),
+                             &orig) == 0) {
+            gChunkSourceTarget = reinterpret_cast<void*>(csAddr);
+            gOrigChunkSourceFn = reinterpret_cast<GenericPassFn>(orig);
+            mStatus.chunkSourceHooked = true;
+            appendDiagLog("[hook] ChunkSource::loadChunk: HOOKED");
+        } else {
+            appendDiagLog("[hook] ChunkSource::loadChunk: pl::memory::hook FAILED");
         }
     }
 
@@ -1707,8 +2056,6 @@ std::string BedrockHooks::defaultHookProfilesJson() {
        << "  \"tessellator_vertex_signature\": \"" << p.tessellatorVertexSignature << "\",\n"
        << "  \"tessellator_vertex_offset\": " << p.tessellatorVertexOffset << ",\n"
        << "  \"render_mesh_immediately2_signature\": \"" << p.renderMeshImmediately2Signature << "\",\n"
-       << "  \"client_instance_vtable_signature\": \"" << p.clientInstanceVtableSignature << "\",\n"
-       << "  \"client_instance_update_slot\": " << p.clientInstanceUpdateSlot << ",\n"
        << "  \"client_instance_update_signature\": \"" << p.clientInstanceUpdateSignature << "\",\n"
        << "  \"client_instance_update_offset\": " << p.clientInstanceUpdateOffset << ",\n"
        << "  \"client_get_local_player_signature\": \"" << p.clientInstanceGetLocalPlayerSignature << "\",\n"
@@ -1716,6 +2063,12 @@ std::string BedrockHooks::defaultHookProfilesJson() {
        << "  \"block_source_get_block_signature\": \"" << p.blockSourceGetBlockSignature << "\",\n"
        << "  \"block_source_get_chunk_signature\": \"" << p.blockSourceGetChunkSignature << "\",\n"
        << "  \"block_source_get_dimension_id_signature\": \"" << p.blockSourceGetDimensionIdSignature << "\",\n"
+       << "  \"overworld_generator_multinoise_signature\": \"" << p.overworldGeneratorMultinoiseSignature << "\",\n"
+       << "  \"chunk_source_load_chunk_signature\": \"" << p.chunkSourceLoadChunkSignature << "\",\n"
+       << "  \"block_block_type_offset\": " << p.blockBlockTypeOffset << ",\n"
+       << "  \"block_type_name_info_offset\": " << p.blockTypeNameInfoOffset << ",\n"
+       << "  \"name_info_full_name_offset\": " << p.nameInfoFullNameOffset << ",\n"
+       << "  \"hashed_string_string_offset\": " << p.hashedStringStringOffset << ",\n"
        << "  \"notes\": \"" << p.notes << "\"\n"
        << "}\n";
     return ss.str();

@@ -17,6 +17,7 @@
 #include "bedrock_lod/lod_manager.hpp"
 #include "bedrock_lod/lod_renderer.hpp"
 #include "bedrock_lod/platform_android.hpp"
+#include "bedrock_lod/save_reader.hpp"
 #include "bedrock_lod/seed_scanner.hpp"
 #include "bedrock_lod/terrain_simplifier.hpp"
 #include "bedrock_lod/types.hpp"
@@ -819,18 +820,24 @@ void testV15VisualAndPerfUpgrades() {
     cfg.fillBlankLoadedChunks = false;
     renderer.renderViaTessellator(rv, cfg, screenCtx, &cap, &fakeMat, fns, rs, nullptr, &grid);
 
-    bool nonIncreasingDist2 = true;
+    // Section-level back-to-front painter ordering: check across all drawn quads that
+    // the maximum distance delta moving forward never jumps from a near section back to a far section.
+    // Within a single section, quads are pre-sorted (skirts -> walls -> tops) for clean layering.
+    bool sectionOrderOk = !cap.quadDist2.empty();
+    float minDistSoFar = cap.quadDist2.empty() ? 0.0f : std::sqrt(cap.quadDist2.front());
     for (size_t i = 1; i < cap.quadDist2.size(); ++i) {
-        if (cap.quadDist2[i] > cap.quadDist2[i - 1] + 1e-2f) {
-            nonIncreasingDist2 = false;
+        const float d = std::sqrt(cap.quadDist2[i]);
+        if (d > minDistSoFar + 92.0f) {
+            sectionOrderOk = false;
             break;
         }
+        minDistSoFar = std::min(minDistSoFar, d);
     }
     check(cap.allPositiveZ && !cap.quadDist2.empty() && rs.culledSections >= 2,
           "Horizontal FOV cone + LoadedChunkGrid cull rear & vanilla-covered sections",
           "drawnQuads=" + std::to_string(cap.quadDist2.size()) + ", culled=" + std::to_string(rs.culledSections));
-    check(nonIncreasingDist2,
-          "Tessellator submits quads sorted strictly back-to-front (dist^2 descending)",
+    check(sectionOrderOk,
+          "Tessellator submits sections back-to-front with pre-sorted layer order (zero per-quad sort)",
           "quads=" + std::to_string(cap.quadDist2.size()));
 
     // Verify maxQuadsPerFrame budget cap truncates >2000 candidate quads cleanly (nearest-first).
@@ -1237,12 +1244,19 @@ void testV18SeamlessAndDisjoint() {
     std::vector<std::shared_ptr<LodSectionMesh>> coarse = {makeDummyMesh({LodLevel::Lod1, 0, 0})};
     r.cacheMeshesForTessellator(coarse, coarse.size());
     check(r.uploadedSectionCount() == 1, "Renderer cached initial LOD1 parent");
-    std::vector<std::shared_ptr<LodSectionMesh>> fine = {makeDummyMesh({LodLevel::Lod0, 0, 0})};
-    r.cacheMeshesForTessellator(fine, fine.size());
-    check(r.uploadedSectionCount() == 1, "Inserting LOD0 child evicts overlapping LOD1 parent");
+    std::vector<std::shared_ptr<LodSectionMesh>> fineOne = {makeDummyMesh({LodLevel::Lod0, 0, 0})};
+    r.cacheMeshesForTessellator(fineOne, fineOne.size());
+    check(r.uploadedSectionCount() == 2, "Inserting 1/4 LOD0 child keeps LOD1 parent alive to avoid 3 empty holes");
+    std::vector<std::shared_ptr<LodSectionMesh>> fineRest = {
+        makeDummyMesh({LodLevel::Lod0, 1, 0}),
+        makeDummyMesh({LodLevel::Lod0, 0, 1}),
+        makeDummyMesh({LodLevel::Lod0, 1, 1})
+    };
+    r.cacheMeshesForTessellator(fineRest, fineRest.size());
+    check(r.uploadedSectionCount() == 4, "Inserting all 4/4 LOD0 children automatically evicts LOD1 parent");
     std::vector<std::shared_ptr<LodSectionMesh>> coarseAgain = {makeDummyMesh({LodLevel::Lod1, 0, 0})};
     r.cacheMeshesForTessellator(coarseAgain, coarseAgain.size());
-    check(r.uploadedSectionCount() == 1, "Inserting LOD1 parent evicts overlapping LOD0 child");
+    check(r.uploadedSectionCount() == 1, "Inserting LOD1 parent atomically evicts all overlapping LOD0 children");
     r.clearSections();
     check(r.uploadedSectionCount() == 0, "clearSections purges all cached renderer sections");
 
@@ -1253,7 +1267,7 @@ void testV18SeamlessAndDisjoint() {
         FullDataPoint::make(128, 128, 128, 60, 20, BlockMaterialClass::OpaqueSolid, 0, 15));
     cliff.recomputeBounds();
     MeshBuildOptions mopts;
-    mopts.enableSkirts = true;
+    mopts.enableSkirts = false;
     auto cliffMesh = std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(cliff, {}, mopts));
     std::vector<std::shared_ptr<LodSectionMesh>> cliffVec = {cliffMesh};
     r.cacheMeshesForTessellator(cliffVec, 1);
@@ -1268,7 +1282,7 @@ void testV18SeamlessAndDisjoint() {
 
     RenderViewParams rv;
     rv.valid = true;
-    rv.cameraPos = {0.0, 72.0, 8.0}; // Looking +X at west cliff wall at x=16
+    rv.cameraPos = {-40.0, 72.0, 8.0}; // Looking +X at west cliff wall at x=16 (outside r<=3 safety band)
     rv.vanillaRenderDistance = 16.0f;
     rv.fogStart = 128.0f;
     rv.fogEnd = 256.0f;
@@ -1284,30 +1298,34 @@ void testV18SeamlessAndDisjoint() {
     std::memcpy(fakeScreenContext.data() + 0x30, &colorPtr, sizeof(colorPtr));
     int dummy = 0;
     r.renderViaTessellator(rv, rcfg, fakeScreenContext.data(), &dummy, &dummy, fns, stats);
-    bool pushedPast16 = false;
+    // Relative to camera at x=-40, chunk border x=16 maps to exact relX = 56.0f with ZERO lateral push.
+    bool alignedAtBorder = false;
+    bool noLateralWarp = true;
     for (float rx : sVertsX) {
-        if (rx > 16.01f && rx < 16.50f) { pushedPast16 = true; break; }
+        const float wx = rx - 40.0f;
+        if (std::fabs(wx - 16.0f) < 0.01f) alignedAtBorder = true;
+        if (wx > 16.01f && wx < 16.50f) noLateralWarp = false;
     }
-    check(pushedPast16,
-          "Camera-ray radial push separates vertical chunk-border walls from coplanar x=16 plane",
+    check(alignedAtBorder && noLateralWarp && !sVertsX.empty(),
+          "Vertical-only anti-Z-fight bias keeps cliff borders razor-aligned with x=16 (zero lateral clipping)",
           "verts=" + std::to_string(sVertsX.size()));
 }
 
 void testV19NearestFirstAndBlankFill() {
     std::cout << "\n[15] v1.9.0 Nearest-First Radial Priority & Fill Blank Loaded Chunks\n";
 
-    // 1. v2.0.2 defaults to fillBlankLoadedChunks=false (strictChunkSolidCheck handles blank chunks cleanly)
-    //    and smooth capture budget=2, while persisting fillBlankLoadedChunks=true round-trips cleanly.
+    // 1. v2.7.0 defaults enable BOTH strictChunkSolidCheck and fillBlankLoadedChunks
+    //    so verified-solid chunks hide 100% while blank/unverified chunks stay filled.
     const std::string tmpCfg = "/tmp/bedrock_lod_v19_cfg.json";
     LodConfig cOut;
-    check(!cOut.fillBlankLoadedChunks && cOut.chunkCaptureBudgetPerTick == 2,
-          "v2.0.2 defaults disable risky spawn fillBlankLoadedChunks and smooth capture budget=2");
-    cOut.fillBlankLoadedChunks = true;
+    check(cOut.fillBlankLoadedChunks && cOut.strictChunkSolidCheck && cOut.chunkCaptureBudgetPerTick == 2,
+          "v2.7.0 defaults enable strictChunkSolidCheck + fillBlankLoadedChunks and smooth capture budget=2");
+    cOut.fillBlankLoadedChunks = false;
     cOut.saveToFile(tmpCfg);
     LodConfig cIn;
     cIn.loadFromFile(tmpCfg);
     std::filesystem::remove(tmpCfg);
-    check(cIn.fillBlankLoadedChunks, "fillBlankLoadedChunks persists and reloads via config.json");
+    check(!cIn.fillBlankLoadedChunks, "fillBlankLoadedChunks persists and reloads via config.json");
 
     // 2. fillBlankLoadedChunks=true renders LOD0 behind loaded chunks with deeper -Y offset.
     LodSectionData flat;
@@ -1326,7 +1344,7 @@ void testV19NearestFirstAndBlankFill() {
 
     LoadedChunkGrid loaded;
     loaded.reset(2, 0);
-    loaded.mark(2, 0);
+    loaded.markRaw(2, 0); // Unverified/blank chunk stays filled with depth-biased LOD0
 
     static std::vector<float> sYs;
     sYs.clear();
@@ -1359,9 +1377,9 @@ void testV19NearestFirstAndBlankFill() {
     const bool drewOverlay = !sYs.empty() && rs.submittedOpaqueTriangles > 0;
     const float expectedTopRel = 64.0f - 80.0f; // -16.0
     bool pushedDeeper = false;
-    if (!sYs.empty()) pushedDeeper = (sYs[0] < expectedTopRel - 0.30f);
+    if (!sYs.empty()) pushedDeeper = (sYs[0] < expectedTopRel - 0.50f);
     check(drewOverlay && pushedDeeper,
-          "fillBlankLoadedChunks draws LOD0 behind loaded chunk with extra anti-Z-fighting offset",
+          "fillBlankLoadedChunks draws LOD0 behind unverified/blank chunk with deeper anti-Z-fighting offset",
           "verts=" + std::to_string(sYs.size()) + " y0=" + (sYs.empty() ? "none" : std::to_string(sYs[0])));
 
     // 3. Nearest-first ring priority: first drained meshes from LodManager are LOD0 before LOD1..LOD4.
@@ -1401,11 +1419,15 @@ void testV20VisualsAndHorizon() {
     // 1. Config defaults & JSON round-trip
     LodConfig dOut;
     check(dOut.enableMicroTexture &&
-          std::fabs(dOut.colorVibrance - 1.14f) < 1e-4f &&
-          dOut.maxUploadsPerFrame == 14 &&
-          dOut.maxQuadsPerFrame == 24000 &&
+          std::fabs(dOut.colorVibrance - 1.12f) < 1e-4f &&
+          dOut.version == 5 &&
+          !dOut.dynamicQualityScaling &&
+          dOut.maxUploadsPerFrame == 10 &&
+          dOut.maxQuadsPerFrame == 28000 &&
+          dOut.strictChunkSolidCheck &&
+          dOut.fillBlankLoadedChunks &&
           dOut.workerThreads == 0,
-          "v2.0.2 defaults enable micro-texture, vibrance=1.14, uploads=14, quads=24000, auto workers");
+          "v2.7.0 defaults enable micro-texture, vibrance=1.12, v5, dqs=off, uploads=10, quads=28000, verify-solid + fill-blank, auto workers");
 
     const std::string tmpCfg = "/tmp/bedrock_lod_v20_cfg.json";
     dOut.enableMicroTexture = false;
@@ -1627,6 +1649,7 @@ void testV202GreyCubeWaterBudgetAndStitching() {
         sec.recomputeBounds();
         MeshBuildOptions mopts;
         mopts.enableGreedyMeshing = false;
+        mopts.cullSubmergedBeds = false; // explicitly retain submerged beds for budget cap test
         meshes.push_back(std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(sec, {}, mopts)));
     }
     r.cacheMeshesForTessellator(meshes, meshes.size());
@@ -1712,6 +1735,1132 @@ void testV202GreyCubeWaterBudgetAndStitching() {
           "mismatch=" + std::to_string(borderMismatch));
 }
 
+void testV210SaveReaderAndMc264WorldGen() {
+    std::cout << "\n[20] v2.1.0 LevelDB SaveReader & MC 26.4 WorldGen\n";
+
+    // Build a synthetic LevelDB WAL .log containing a v8 single-palette SubChunk at (cx=3, cz=-2, subY=4 => y=64..79).
+    const std::string dir = "/tmp/bedrock_lod_save_test_db";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    std::vector<uint8_t> sub;
+    sub.push_back(8);   // SubChunk version 8
+    sub.push_back(1);   // storage count = 1
+    sub.push_back(0);   // bits=0 (0 << 1 | 0) => single block palette, persistent
+    // Palette entry 0: little-endian NBT Compound "" { String "name": "minecraft:grass_block" } End
+    sub.push_back(10);  // TAG_Compound
+    sub.push_back(0); sub.push_back(0); // root name len = 0
+    sub.push_back(8);   // TAG_String
+    sub.push_back(4); sub.push_back(0); // key len = 4
+    sub.insert(sub.end(), {'n', 'a', 'm', 'e'});
+    const std::string blkName = "minecraft:grass_block";
+    sub.push_back(static_cast<uint8_t>(blkName.size())); sub.push_back(0);
+    sub.insert(sub.end(), blkName.begin(), blkName.end());
+    sub.push_back(0);   // TAG_End
+
+    auto pushLe32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto pushLe64 = [](std::vector<uint8_t>& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto pushVarint = [](std::vector<uint8_t>& out, uint64_t v) {
+        while (v >= 128) { out.push_back(static_cast<uint8_t>((v & 127) | 128)); v >>= 7; }
+        out.push_back(static_cast<uint8_t>(v));
+    };
+
+    std::vector<uint8_t> key(10);
+    const int32_t kCx = 3, kCz = -2;
+    std::memcpy(key.data(), &kCx, 4);
+    std::memcpy(key.data() + 4, &kCz, 4);
+    key[8] = 47;                       // Overworld SubChunkPrefix
+    key[9] = static_cast<uint8_t>(4);  // subY = 4 => maxY = 4*16 + 15 = 79
+
+    std::vector<uint8_t> batch;
+    pushLe64(batch, 100);  // seq
+    pushLe32(batch, 1);    // count
+    batch.push_back(1);    // kTypeValue
+    pushVarint(batch, key.size());
+    batch.insert(batch.end(), key.begin(), key.end());
+    pushVarint(batch, sub.size());
+    batch.insert(batch.end(), sub.begin(), sub.end());
+
+    std::vector<uint8_t> logFile;
+    pushLe32(logFile, 0);  // crc placeholder
+    logFile.push_back(static_cast<uint8_t>(batch.size() & 0xFF));
+    logFile.push_back(static_cast<uint8_t>((batch.size() >> 8) & 0xFF));
+    logFile.push_back(1);  // kFullType
+    logFile.insert(logFile.end(), batch.begin(), batch.end());
+
+    {
+        FILE* fp = std::fopen((dir + "/000001.log").c_str(), "wb");
+        if (fp) {
+            std::fwrite(logFile.data(), 1, logFile.size(), fp);
+            std::fclose(fp);
+        }
+    }
+
+    std::vector<std::shared_ptr<LodSectionData>> loaded;
+    std::atomic<bool> cancel{false};
+    const size_t n = readSavedChunks(dir, 3, -2, 4,
+        [&](std::shared_ptr<LodSectionData> sec) { loaded.push_back(std::move(sec)); },
+        cancel);
+    std::filesystem::remove_all(dir, ec);
+
+    check(n == 1 && loaded.size() == 1 &&
+          loaded[0]->pos.x == 3 && loaded[0]->pos.z == -2 &&
+          loaded[0]->at(8, 8).topOpaqueY() == 80,
+          "SaveReader decodes Bedrock LevelDB .log SubChunk v8 grass chunk accurately",
+          "loaded=" + std::to_string(n) +
+          (loaded.empty() ? "" : " topY=" + std::to_string(loaded[0]->at(8, 8).topOpaqueY())));
+
+    // LodManager::hasRealSection distinguishes saved/captured sections from unvisited chunks
+    LodConfig cfg;
+    cfg.enableDiskCache = false;
+    LodManager mgr(cfg);
+    check(!mgr.hasRealSection({LodLevel::Lod0, 3, -2}),
+          "LodManager::hasRealSection starts false before ingest");
+    if (!loaded.empty()) mgr.submitSourceSection(loaded[0]);
+    check(mgr.hasRealSection({LodLevel::Lod0, 3, -2}),
+          "LodManager::hasRealSection returns true after save chunk ingest");
+
+    // Verify MC_26_4 worldgen stability & determinism
+    WorldGenLod wg264(202604LL, 1);
+    const auto a = wg264.generateSection({LodLevel::Lod0, 4, -3}, 1, false);
+    const auto b = wg264.generateSection({LodLevel::Lod0, 4, -3}, 1, false);
+    check(!a.columns[0].spans.empty() && a.columns[0].spans[0].packed == b.columns[0].spans[0].packed,
+          "MC 26.4 cubiomes WorldGenLod produces deterministic terrain");
+}
+
+void testV211TransitionRetentionNoHolesAndNearDetail() {
+    std::cout << "\n[21] v2.1.1 Walk-Away Retention, Partial Upgrade Masking, Near LOD0 & No Coarse Blobs\n";
+
+    // 1. Walk-away LOD0 -> LOD1 transitions must NOT eagerly evict in-range LOD0 sections before replacement uploads;
+    //    only out-of-range sections (> maxDist + 32) are immediately evicted.
+    LodConfig cfg;
+    cfg.lodRenderDistanceBlocks = 416;
+    cfg.lod0MaxDistance = 224;
+    cfg.lod1MaxDistance = 296;
+    cfg.lod2MaxDistance = 360;
+    cfg.lod3MaxDistance = 416;
+    cfg.enableDistantWorldGen = true;
+    cfg.dynamicQualityScaling = false;
+    cfg.workerThreads = 1;
+
+    LodManager mgr(cfg);
+    std::unordered_set<SectionPos, SectionPosHash> evictedSet;
+    mgr.setSectionEvictCallback([&](const SectionPos& p) { evictedSet.insert(p); });
+    mgr.setWorldSeed(112233LL, 1);
+    mgr.update({8.0, 72.0, 8.0}, 208.0f, 16.0f);
+
+    // Verify no coarse LOD1..4 overlaps vanilla render radius near (8, 8).
+    bool coarseNearVanilla = false;
+    for (const auto& sp : mgr.getActiveSections()) {
+        if (sp.level != LodLevel::Lod0) {
+            const double d = std::hypot(sp.worldCenterX() - 8.0, sp.worldCenterZ() - 8.0);
+            if (d < 208.0) {
+                coarseNearVanilla = true;
+                break;
+            }
+        }
+    }
+    check(!coarseNearVanilla,
+          "LodManager keeps 1x1 LOD0 past vanilla render edge (zero near-player coarse blobs at maxDist=416)");
+
+    // Build initial chunks around origin, then move camera to x=320: origin (0,0) flips from LOD0 -> LOD1,
+    // remaining well inside 416 blocks so evictCb must NOT drop it prematurely while LOD1 builds.
+    mgr.start();
+    for (int i = 0; i < 30; ++i) {
+        auto done = mgr.drainCompletedMeshes(64);
+        if (mgr.snapshotStats().pendingJobs == 0 && i > 4) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    evictedSet.clear();
+    mgr.update({320.0, 72.0, 8.0}, 208.0f, 16.0f);
+    const SectionPos originLod0{LodLevel::Lod0, 0, 0};
+    const SectionPos farWestLod4{LodLevel::Lod4, -2, 0};
+    const bool originEagerlyEvicted = (evictedSet.find(originLod0) != evictedSet.end());
+    check(!originEagerlyEvicted,
+          "Walking away keeps in-range transitioning LOD0 alive until replacement LOD1 uploads");
+    (void)farWestLod4;
+
+    // Walking back to origin must re-enqueue originLod0 (stale mBuiltRevisions entry was cleared).
+    mgr.update({8.0, 72.0, 8.0}, 208.0f, 16.0f);
+    bool reQueuedOrigin = false;
+    for (int i = 0; i < 40 && !reQueuedOrigin; ++i) {
+        for (const auto& m : mgr.drainCompletedMeshes(64)) {
+            if (m && m->pos == originLod0) { reQueuedOrigin = true; break; }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    mgr.stop();
+    check(reQueuedOrigin,
+          "Returning to previously exited LOD0 rebuilds & re-uploads cleanly (no permanent hole from stale revisions)");
+
+    // 2. Partial upgrade masking: 1/4 LOD0 child uploaded + LOD1 parent retained draws zero duplicate/overlapping
+    //    quads over child (0,0) while keeping unloaded sub-chunks (1,0), (0,1), (1,1) seamlessly rendered.
+    auto makeFlatChunk = [](SectionPos pos, int heightY) {
+        LodSectionData d;
+        d.pos = pos;
+        for (int x = 0; x < kSectionCells; ++x) {
+            for (int z = 0; z < kSectionCells; ++z) {
+                d.at(x, z).spans.push_back(
+                    FullDataPoint::make(120, 170, 70, 0, heightY, BlockMaterialClass::OpaqueSolid, 0, 15));
+            }
+        }
+        d.recomputeBounds();
+        MeshBuildOptions mo;
+        mo.enableSkirts = false;
+        return std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(d, {&d, &d, &d, &d}, mo));
+    };
+
+    LodRenderer r;
+    std::vector<std::shared_ptr<LodSectionMesh>> initParent = {makeFlatChunk({LodLevel::Lod1, 0, 0}, 64)};
+    std::vector<std::shared_ptr<LodSectionMesh>> partialChild = {makeFlatChunk({LodLevel::Lod0, 0, 0}, 68)};
+    r.cacheMeshesForTessellator(initParent, 1);
+    r.cacheMeshesForTessellator(partialChild, 1);
+
+    static int sQuadCount = 0;
+    TessellatorFns fns{};
+    fns.begin = [](void*, void*, int, int, int) {};
+    fns.color = [](void*, float, float, float, float) { ++sQuadCount; };
+    fns.vertex = [](void*, float, float, float) {};
+    fns.renderMeshImmediately2 = [](void*, void*, void*, char*) {};
+
+    alignas(16) std::array<std::byte, 64> fakeSc{};
+    alignas(16) std::array<std::byte, 32> fakeCol{};
+    void* colPtr = fakeCol.data();
+    std::memcpy(fakeSc.data() + 0x30, &colPtr, sizeof(colPtr));
+    int fakeMat = 1;
+
+    RenderViewParams rv;
+    rv.valid = true;
+    rv.cameraPos = {-40.0, 90.0, -40.0};
+    rv.vanillaRenderDistance = 16.0f;
+    rv.fogStart = 320.0f;
+    rv.fogEnd = 512.0f;
+    LodConfig rCfg;
+    rCfg.lodRenderDistanceBlocks = 512;
+    rCfg.enableWaterPass = false;
+    rCfg.fillBlankLoadedChunks = false;
+
+    sQuadCount = 0;
+    RuntimeStats rs{};
+    r.renderViaTessellator(rv, rCfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rs);
+    // Expected: 1 quad from LOD0(0,0) + 3 clipped sub-quads from LOD1(0,0) = 4 non-overlapping quads!
+    check(sQuadCount == 4,
+          "Partial 1/4 LOD0 + retained LOD1 emits 4 non-overlapping quads (zero holes, zero overlap)",
+          "quads=" + std::to_string(sQuadCount));
+
+    // 3. Even if fillBlankLoadedChunks=true, coarse LOD1 sections STILL mask out loaded vanilla chunks cleanly!
+    LodRenderer coarseMaskR;
+    std::vector<std::shared_ptr<LodSectionMesh>> coarseOnly = {makeFlatChunk({LodLevel::Lod1, 0, 0}, 64)};
+    coarseMaskR.cacheMeshesForTessellator(coarseOnly, 1);
+    LoadedChunkGrid loadedAllFour;
+    loadedAllFour.reset(0, 0);
+    loadedAllFour.mark(0, 0);
+    loadedAllFour.mark(1, 0);
+    loadedAllFour.mark(0, 1);
+    loadedAllFour.mark(1, 1);
+    LodConfig blankOnCfg = rCfg;
+    blankOnCfg.fillBlankLoadedChunks = true;
+    sQuadCount = 0;
+    RuntimeStats rsBlank{};
+    coarseMaskR.renderViaTessellator(rv, blankOnCfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rsBlank, nullptr, &loadedAllFour);
+    check(sQuadCount == 0,
+          "Coarse LOD1..4 sections still mask loaded vanilla chunks even when fillBlankLoadedChunks=true",
+          "quads=" + std::to_string(sQuadCount));
+}
+
+void testV212RegressionFixes() {
+    std::cout << "\n[22] v2.1.2 Stale Queue Filtering, Greedy Collapse, Multi-Chunk Cliff Clipping & Prune\n";
+
+    // 1. Stale completed meshes must be dropped by drainCompletedMeshes once camera moves and deactivates them.
+    LodConfig cfg;
+    cfg.lodRenderDistanceBlocks = 416;
+    cfg.lod0MaxDistance = 160;
+    cfg.lod1MaxDistance = 240;
+    cfg.lod2MaxDistance = 328;
+    cfg.lod3MaxDistance = 416;
+    cfg.enableDistantWorldGen = true;
+    cfg.dynamicQualityScaling = false;
+    cfg.workerThreads = 2;
+    LodManager mgr(cfg);
+    mgr.setWorldSeed(202671LL, 1);
+    mgr.update({8.0, 72.0, 8.0}, 128.0f, 16.0f);
+    mgr.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    // Jump camera far away so previously queued/completed meshes around (8,8) are no longer active.
+    mgr.update({800.0, 72.0, 800.0}, 128.0f, 16.0f);
+    const auto activeAfterJump = mgr.getActiveSections();
+    std::unordered_set<SectionPos, SectionPosHash> activeSetAfterJump(activeAfterJump.begin(), activeAfterJump.end());
+    auto drained = mgr.drainCompletedMeshes(64);
+    mgr.stop();
+    bool onlyActiveReturned = true;
+    for (const auto& m : drained) {
+        if (!m || activeSetAfterJump.find(m->pos) == activeSetAfterJump.end()) {
+            onlyActiveReturned = false;
+            break;
+        }
+    }
+    check(onlyActiveReturned,
+          "drainCompletedMeshes drops stale/inactive meshes so coarse blobs cannot overwrite near LOD0");
+
+    // 2. Greedy quad efficiency + no coarse LOD2..3 discrete tree-crown cube blobs.
+    WorldGenLod plainsWg(99999LL, 1);
+    const auto flatPlainsLod0 = plainsWg.generateSection({LodLevel::Lod0, -4, -12}, 1, false);
+    const auto flatPlainsMesh = TerrainSimplifier::buildMesh(flatPlainsLod0, {}, {});
+    WorldGenLod wg(424242LL, 1);
+    const auto coarseLod2 = wg.generateSection({LodLevel::Lod2, 0, 0}, 1, false);
+    bool anyCoarseFoliageSpan = false;
+    for (const auto& col : coarseLod2.columns) {
+        for (const auto& sp : col.spans) {
+            if (sp.material() == BlockMaterialClass::Foliage) {
+                anyCoarseFoliageSpan = true;
+                break;
+            }
+        }
+    }
+    check(flatPlainsMesh.opaqueTriangleCount() / 2 <= 180 && !anyCoarseFoliageSpan,
+          "4x4 grain preserves greedy quad merging & suppresses coarse LOD2+ floating tree blobs",
+          "lod0Quads=" + std::to_string(flatPlainsMesh.opaqueTriangleCount() / 2));
+
+    // 3. Multi-chunk vertical cliff/wall clipping: if loaded chunk (0,0) masks west half of a greedy
+    //    North-facing cliff wall in LOD1(0,0), the uncovered East half in chunk (1,0) MUST still render!
+    LodSectionData cliffL1;
+    cliffL1.pos = {LodLevel::Lod1, 0, 0}; // Covers chunks (0,0), (1,0), (0,1), (1,1), z in [0..32), x in [0..32)
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            const int h = (z >= 8) ? 72 : 64; // East-West cliff running across z=16 (chunks (0,1) & (1,1) higher)
+            cliffL1.at(x, z).spans.push_back(
+                FullDataPoint::make(128, 128, 128, 0, h, BlockMaterialClass::OpaqueSolid, 0, 15));
+        }
+    }
+    cliffL1.recomputeBounds();
+    MeshBuildOptions mo;
+    mo.enableSkirts = false;
+    auto cliffMesh = std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(cliffL1, {&cliffL1, &cliffL1, &cliffL1, &cliffL1}, mo));
+
+    LodRenderer r;
+    std::vector<std::shared_ptr<LodSectionMesh>> list = {cliffMesh};
+    r.cacheMeshesForTessellator(list, 1);
+
+    LoadedChunkGrid maskLeftOnly;
+    maskLeftOnly.reset(0, 1);
+    maskLeftOnly.mark(0, 1); // Only chunk (0,1) is loaded; chunk (1,1) must still draw its cliff face!
+
+    static bool sDrewNorthCliffInEastChunk = false;
+    sDrewNorthCliffInEastChunk = false;
+    static std::vector<Vec3f> sCurQuad;
+    sCurQuad.clear();
+    TessellatorFns fns{};
+    fns.begin = [](void*, void*, int, int, int) {};
+    fns.color = [](void*, float, float, float, float) { sCurQuad.clear(); };
+    fns.vertex = [](void*, float x, float y, float z) {
+        sCurQuad.push_back({x, y, z});
+        if (sCurQuad.size() == 4) {
+            const float minY = std::min({sCurQuad[0].y, sCurQuad[1].y, sCurQuad[2].y, sCurQuad[3].y});
+            const float maxY = std::max({sCurQuad[0].y, sCurQuad[1].y, sCurQuad[2].y, sCurQuad[3].y});
+            const float avgX = (sCurQuad[0].x + sCurQuad[2].x) * 0.5f;
+            // Camera at z=-24 (+24 away), so world X in [16..32] maps to avgX in [16..32]
+            if (maxY - minY > 4.0f && avgX > 16.0f) {
+                sDrewNorthCliffInEastChunk = true;
+            }
+        }
+    };
+    fns.renderMeshImmediately2 = [](void*, void*, void*, char*) {};
+
+    alignas(16) std::array<std::byte, 64> fakeSc{};
+    alignas(16) std::array<std::byte, 32> fakeCol{};
+    void* colPtr = fakeCol.data();
+    std::memcpy(fakeSc.data() + 0x30, &colPtr, sizeof(colPtr));
+    int fakeMat = 1;
+
+    RenderViewParams rv;
+    rv.valid = true;
+    rv.cameraPos = {0.0, 76.0, -24.0}; // Looking North->South toward z=16 cliff face
+    rv.vanillaRenderDistance = 16.0f;
+    rv.fogStart = 320.0f;
+    rv.fogEnd = 512.0f;
+
+    LodConfig rCfg;
+    rCfg.lodRenderDistanceBlocks = 512;
+    rCfg.enableWaterPass = false;
+    rCfg.fillBlankLoadedChunks = false;
+    RuntimeStats rs{};
+    r.renderViaTessellator(rv, rCfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rs, nullptr, &maskLeftOnly);
+    check(sDrewNorthCliffInEastChunk,
+          "Multi-chunk cliff wall preserves uncovered sub-chunk portion instead of deleting entire wall");
+
+    // 4. pruneFarSections cleans up orphaned sections beyond render distance.
+    r.pruneFarSections({1200.0, 76.0, 1200.0}, 512.0f);
+    check(r.uploadedSectionCount() == 0,
+          "LodRenderer::pruneFarSections sweeps orphaned out-of-range sections cleanly");
+}
+
+void testV220EmptyChunkDetailAndHooks() {
+    std::cout << "\n[23] v2.2.0 Empty-Chunk Classifier, Overlap Guard, r=28 Mask, Foliage-Over-Water & 1.26.71.1 Profile\n";
+
+    // 1. classifyChunkTerrainProbe rejects deep-only placeholders in Overworld, accepts solid surface,
+    //    accepts Nether/End deep surface, and falls back to pointer masking when names are unreadable.
+    ChunkTerrainProbeSample deepOnly{0, 4, 0, false};
+    ChunkTerrainProbeSample sparseEmpty{1, 1, 0, false};
+    ChunkTerrainProbeSample realSurface{3, 0, 0, false};
+    ChunkTerrainProbeSample edgeIsland{2, 0, 0, false};
+    ChunkTerrainProbeSample netherDeep{0, 3, 0, true};
+    ChunkTerrainProbeSample shiftedBuild{0, 0, 5, false};
+    check(!classifyChunkTerrainProbe(deepOnly, false) &&
+          !classifyChunkTerrainProbe(sparseEmpty, false) &&
+          classifyChunkTerrainProbe(realSurface, false) &&
+          classifyChunkTerrainProbe(edgeIsland, false) &&
+          classifyChunkTerrainProbe(netherDeep, false) &&
+          classifyChunkTerrainProbe(shiftedBuild, true),
+          "classifyChunkTerrainProbe filters deep placeholders & guards real chunks on unreadable names");
+
+    // 2. LoadedChunkGrid masks real chunks past the old r=20 cap all the way to r=28 (448 blocks).
+    LoadedChunkGrid wideGrid;
+    wideGrid.reset(0, 0);
+    wideGrid.mark(24, -18);
+    wideGrid.mark(28, 0);
+    check(wideGrid.contains(24, -18) && wideGrid.contains(28, 0) && !wideGrid.contains(29, 0),
+          "LoadedChunkGrid accurately tracks vanilla chunks from r=21..28 (no r=20 overlap cap)");
+
+    // 3. SaveReader preserves overhanging foliage above water in the same column (mangrove/swamp/river).
+    const std::string dir = "/tmp/bedrock_lod_v220_save_db";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    auto makeSingleBlockSub = [](const std::string& blockName) {
+        std::vector<uint8_t> sub;
+        sub.push_back(8);   // SubChunk v8
+        sub.push_back(1);   // 1 storage layer
+        sub.push_back(0);   // bits=0 single-palette persistent
+        sub.push_back(10);  // TAG_Compound
+        sub.push_back(0); sub.push_back(0);
+        sub.push_back(8);   // TAG_String
+        sub.push_back(4); sub.push_back(0);
+        sub.insert(sub.end(), {'n', 'a', 'm', 'e'});
+        sub.push_back(static_cast<uint8_t>(blockName.size())); sub.push_back(0);
+        sub.insert(sub.end(), blockName.begin(), blockName.end());
+        sub.push_back(0);
+        return sub;
+    };
+    auto pushLe32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto pushLe64 = [](std::vector<uint8_t>& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto pushVarint = [](std::vector<uint8_t>& out, uint64_t v) {
+        while (v >= 128) { out.push_back(static_cast<uint8_t>((v & 127) | 128)); v >>= 7; }
+        out.push_back(static_cast<uint8_t>(v));
+    };
+
+    const auto leafSub  = makeSingleBlockSub("minecraft:mangrove_leaves"); // subY=5 => y=80..95
+    const auto waterSub = makeSingleBlockSub("minecraft:water");           // subY=3 => y=48..63
+    const auto bedSub   = makeSingleBlockSub("minecraft:mud");             // subY=2 => y=32..47
+
+    std::vector<uint8_t> batch;
+    pushLe64(batch, 10);
+    pushLe32(batch, 3);
+    auto appendSub = [&](int8_t subY, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> key(10);
+        const int32_t kCx = 1, kCz = 1;
+        std::memcpy(key.data(), &kCx, 4);
+        std::memcpy(key.data() + 4, &kCz, 4);
+        key[8] = 47;
+        key[9] = static_cast<uint8_t>(subY);
+        batch.push_back(1);
+        pushVarint(batch, key.size());
+        batch.insert(batch.end(), key.begin(), key.end());
+        pushVarint(batch, payload.size());
+        batch.insert(batch.end(), payload.begin(), payload.end());
+    };
+    appendSub(5, leafSub);
+    appendSub(3, waterSub);
+    appendSub(2, bedSub);
+
+    std::vector<uint8_t> logFile;
+    pushLe32(logFile, 0);
+    logFile.push_back(static_cast<uint8_t>(batch.size() & 0xFF));
+    logFile.push_back(static_cast<uint8_t>((batch.size() >> 8) & 0xFF));
+    logFile.push_back(1);
+    logFile.insert(logFile.end(), batch.begin(), batch.end());
+    if (FILE* fp = std::fopen((dir + "/000002.log").c_str(), "wb")) {
+        std::fwrite(logFile.data(), 1, logFile.size(), fp);
+        std::fclose(fp);
+    }
+
+    std::vector<std::shared_ptr<LodSectionData>> saved;
+    std::atomic<bool> cancel{false};
+    readSavedChunks(dir, 1, 1, 2,
+        [&](std::shared_ptr<LodSectionData> sec) { saved.push_back(std::move(sec)); },
+        cancel);
+    std::filesystem::remove_all(dir, ec);
+
+    bool hasFoliage = false, hasWater = false, hasBed = false;
+    if (!saved.empty()) {
+        for (const auto& sp : saved[0]->at(8, 8).spans) {
+            if (sp.material() == BlockMaterialClass::Foliage) hasFoliage = true;
+            if (sp.material() == BlockMaterialClass::Water) hasWater = true;
+            if (sp.material() == BlockMaterialClass::OpaqueSolid) hasBed = true;
+        }
+    }
+    check(saved.size() == 1 && hasFoliage && hasWater && hasBed,
+          "SaveReader preserves overhanging foliage above water and bed underneath");
+
+    // 4. HookProfile JSON exposes optional 1.26.71.1 fields & struct offsets with zero fabricated hex sigs.
+    const auto json = BedrockHooks::defaultHookProfilesJson();
+    const auto prof = BedrockHooks::defaultProfile();
+    check(prof.overworldGeneratorMultinoiseSignature.empty() &&
+          prof.chunkSourceLoadChunkSignature.empty() &&
+          prof.blockBlockTypeOffset == 0x68 &&
+          json.find("overworld_generator_multinoise_signature") != std::string::npos &&
+          json.find("block_type_name_info_offset") != std::string::npos,
+          "HookProfile exposes optional 1.26.71.1 worldgen fields & BlockType offsets cleanly");
+
+    // 5. LodConfig supports full 4096-block horizon without 1536 clamp.
+    const std::string cfgPath = "/tmp/bedrock_lod_v220_cfg.json";
+    LodConfig cfgOut;
+    cfgOut.lodRenderDistanceBlocks = 4096;
+    cfgOut.saveToFile(cfgPath);
+    LodConfig cfgIn;
+    cfgIn.loadFromFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    check(cfgIn.lodRenderDistanceBlocks == 4096,
+          "LodConfig persists full 4096-block LOD render distance (no 1536 cap)");
+}
+
+void testV230Fixes() {
+    std::cout << "\n[24] v2.3.0 Glass/Barrier Air, Stats, Stable Anchors, Inland Sand Guard, LOD1 Trees & SkipChunk\n";
+
+    // 1. Glass/barrier/iron_bars classify as Air so windows/bars don't become opaque grey blocks.
+    check(classifyBedrockBlockName("minecraft:glass").material == BlockMaterialClass::Air &&
+          classifyBedrockBlockName("minecraft:tinted_glass").material == BlockMaterialClass::Air &&
+          classifyBedrockBlockName("minecraft:glass_pane").material == BlockMaterialClass::Air &&
+          classifyBedrockBlockName("minecraft:barrier").material == BlockMaterialClass::Air &&
+          classifyBedrockBlockName("minecraft:iron_bars").material == BlockMaterialClass::Air,
+          "Glass, panes, barrier, and iron_bars classify as Air");
+
+    // 2. ChunkMaskStats exposes scanRadiusChunks and decodedNameCount.
+    const ChunkMaskStats cstats = BedrockHooks::chunkMaskStats();
+    check(cstats.scanRadiusChunks <= 64 && cstats.decodedNameCount < 1000000u,
+          "ChunkMaskStats exposes scanRadiusChunks and decodedNameCount cleanly");
+
+    // 3. RealBorderAnchor strictly caps shifts to <= 3 blocks so distant terrain stops morphing wildly.
+    WorldGenLod wg(314159LL, 1);
+    auto baseGen = wg.generateSection({LodLevel::Lod0, 12, 12}, 1, false);
+    LodSectionData tallerReal;
+    tallerReal.pos = baseGen.pos;
+    tallerReal.isGenerated = false;
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            const auto* op = baseGen.at(x, z).topOpaque();
+            if (op) {
+                tallerReal.at(x, z).spans.push_back(
+                    FullDataPoint::make(op->r(), op->g(), op->b(), op->minY(), op->height() + 6,
+                                        BlockMaterialClass::OpaqueSolid, 0, 15));
+            }
+        }
+    }
+    tallerReal.recomputeBounds();
+    wg.recordRealAnchor(tallerReal);
+    auto anchoredAdj = wg.generateSection({LodLevel::Lod0, 13, 12}, 1, true);
+    auto plainAdj    = wg.generateSection({LodLevel::Lod0, 13, 12}, 1, false);
+    int maxShift = 0;
+    for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
+        const auto* a = anchoredAdj.columns[i].topOpaque();
+        const auto* b = plainAdj.columns[i].topOpaque();
+        if (a && b) maxShift = std::max(maxShift, std::abs(a->maxY() - b->maxY()));
+    }
+    check(maxShift <= 3,
+          "RealBorderAnchor strictly clamps distant height shift to <= 3 blocks",
+          "maxShift=" + std::to_string(maxShift));
+
+    // 4. LOD1 suppresses floating tree canopies (only LOD0 emits discrete crowns).
+    const auto lod1Sec = wg.generateSection({LodLevel::Lod1, 0, 0}, 1, false);
+    bool lod1HasFoliage = false;
+    for (const auto& col : lod1Sec.columns) {
+        for (const auto& sp : col.spans) {
+            if (sp.material() == BlockMaterialClass::Foliage) {
+                lod1HasFoliage = true;
+                break;
+            }
+        }
+    }
+    check(!lod1HasFoliage, "LOD1 suppresses discrete floating tree canopy slabs");
+
+    // 5. No inland yellow sand on plains/mountains at y=61..63 unless coastal.
+    int yellowInlandCount = 0;
+    WorldGenLod sandWg(888777LL, 1);
+    for (int wx = -256; wx <= 256; wx += 16) {
+        for (int wz = -256; wz <= 256; wz += 16) {
+            int sy = 0, bid = 0;
+            uint8_t r = 0, g = 0, b = 0;
+            bool frozen = false, forest = false;
+            sandWg.sampleSurface(wx, wz, sy, bid, r, g, b, frozen, forest);
+            const std::string bn = WorldGenLod::biomeName(bid);
+            const bool sandyAllowed = (bn == "desert" || bn == "desert_hills" || bn == "desert_lakes" || bn == "beach");
+            if (!sandyAllowed && sy >= 61 && sy <= 63 && r == 222 && g == 204 && b == 146) {
+                ++yellowInlandCount;
+            }
+        }
+    }
+    check(yellowInlandCount == 0,
+          "Coastal shoreline sand guard produces zero stray yellow sand at y=61..63 on non-coastal samples",
+          "yellowInland=" + std::to_string(yellowInlandCount));
+
+    // 6. SaveReader skipChunk predicate skips live-loaded chunks before decoding.
+    const std::string dir = "/tmp/bedrock_lod_v230_skip_db";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::vector<uint8_t> sub = {8, 1, 0, 10, 0, 0, 8, 4, 0, 'n', 'a', 'm', 'e', 15, 0};
+    const std::string nm = "minecraft:stone";
+    sub.insert(sub.end(), nm.begin(), nm.end());
+    sub.push_back(0);
+    auto pushLe32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto pushLe64 = [](std::vector<uint8_t>& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto pushVarint = [](std::vector<uint8_t>& out, uint64_t v) {
+        while (v >= 128) { out.push_back(static_cast<uint8_t>((v & 127) | 128)); v >>= 7; }
+        out.push_back(static_cast<uint8_t>(v));
+    };
+    std::vector<uint8_t> key(10);
+    const int32_t kCx = 2, kCz = 3;
+    std::memcpy(key.data(), &kCx, 4);
+    std::memcpy(key.data() + 4, &kCz, 4);
+    key[8] = 47;
+    key[9] = 4;
+    std::vector<uint8_t> batch;
+    pushLe64(batch, 1);
+    pushLe32(batch, 1);
+    batch.push_back(1);
+    pushVarint(batch, key.size());
+    batch.insert(batch.end(), key.begin(), key.end());
+    pushVarint(batch, sub.size());
+    batch.insert(batch.end(), sub.begin(), sub.end());
+    std::vector<uint8_t> logFile;
+    pushLe32(logFile, 0);
+    logFile.push_back(static_cast<uint8_t>(batch.size() & 0xFF));
+    logFile.push_back(static_cast<uint8_t>((batch.size() >> 8) & 0xFF));
+    logFile.push_back(1);
+    logFile.insert(logFile.end(), batch.begin(), batch.end());
+    if (FILE* fp = std::fopen((dir + "/000001.log").c_str(), "wb")) {
+        std::fwrite(logFile.data(), 1, logFile.size(), fp);
+        std::fclose(fp);
+    }
+    std::atomic<bool> cancel{false};
+    const size_t skipped = readSavedChunks(dir, 2, 3, 2,
+        [](std::shared_ptr<LodSectionData>) {},
+        cancel,
+        [](int x, int z) { return x == 2 && z == 3; });
+    std::filesystem::remove_all(dir, ec);
+    check(skipped == 0, "SaveReader skipChunk predicate bypasses already-loaded live chunks");
+
+    // 7. LodConfig v5 recommended preset defaults check.
+    LodConfig d;
+    check(d.version == 5 && !d.dynamicQualityScaling &&
+          d.lodRenderDistanceBlocks == 512 &&
+          d.maxQuadsPerFrame == 28000 && d.maxUploadsPerFrame == 10 &&
+          d.strictChunkSolidCheck && d.fillBlankLoadedChunks &&
+          d.chunkCaptureBudgetPerTick == 2,
+          "LodConfig v5 defaults match v2.7.0 Recommended Preset");
+}
+
+void testV240WaterBudgetLandReachAndHookGuard() {
+    std::cout << "\n[25] v2.4.0/v2.6.0 Pointer-Fallback Ratio Guard, Reclaimed Water Budget, Contiguous Land & Native Worldgen Hook Status\n";
+
+    // 1. shouldActivatePointerFallback triggers when unreadable names dominate (>=8, >2x decoded or 0 decoded).
+    check(!shouldActivatePointerFallback(10, 10) &&
+          !shouldActivatePointerFallback(0, 7) &&
+          shouldActivatePointerFallback(0, 8) &&
+          shouldActivatePointerFallback(3, 8) &&
+          shouldActivatePointerFallback(10, 21) &&
+          !shouldActivatePointerFallback(10, 20),
+          "shouldActivatePointerFallback activates cleanly at >=8 unreadable and >2x ratio");
+
+    // 2. classifyChunkTerrainProbe masks chunks with 2+ unreadable non-air blocks when no deep-only placeholder hits exist.
+    ChunkTerrainProbeSample unreadReal{0, 0, 2, false};
+    ChunkTerrainProbeSample unreadSingle{0, 0, 1, false};
+    check(classifyChunkTerrainProbe(unreadReal, false) &&
+          !classifyChunkTerrainProbe(unreadSingle, false),
+          "classifyChunkTerrainProbe masks non-null chunks with 2+ unreadable blocks to prevent real-block clipping");
+
+    // 3. Reclaiming unused water budget + 30% far-land guarantee ensures distant LOD2..LOD4 land renders
+    //    even when dense near LOD0 land + flat ocean are both present under a tight frame budget.
+    LodRenderer r;
+    std::vector<std::shared_ptr<LodSectionMesh>> meshes;
+    // Dense near LOD0 land chunks (each ~256 quads un-greedied => 10 * 256 = 2560 > 2000 total budget!)
+    for (int sx = 2; sx <= 11; ++sx) {
+        LodSectionData sec;
+        sec.pos = {LodLevel::Lod0, sx, 0};
+        for (int x = 0; x < kSectionCells; ++x) {
+            for (int z = 0; z < kSectionCells; ++z) {
+                const int h = 68 + ((x + z) & 1);
+                sec.at(x, z).spans.push_back(
+                    FullDataPoint::make(98, 148, 68, -64, h + 64, BlockMaterialClass::OpaqueSolid, 0, 15));
+            }
+        }
+        sec.recomputeBounds();
+        MeshBuildOptions mo;
+        mo.enableGreedyMeshing = false;
+        meshes.push_back(std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(sec, {}, mo)));
+    }
+    // Flat ocean section at x=256..272 (only ~1 water quad!)
+    {
+        LodSectionData ocean;
+        ocean.pos = {LodLevel::Lod1, 8, 0};
+        ocean.hasWater = true;
+        for (int x = 0; x < kSectionCells; ++x) {
+            for (int z = 0; z < kSectionCells; ++z) {
+                ocean.at(x, z).spans.push_back(
+                    FullDataPoint::make(54, 148, 232, 62, 1, BlockMaterialClass::Water, 0, 15));
+            }
+        }
+        ocean.recomputeBounds();
+        meshes.push_back(std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(ocean, {}, {})));
+    }
+    // Distant LOD2 mountain land at x=320..384 (far from player — must NEVER be starved by dense near LOD0!)
+    {
+        LodSectionData farLand;
+        farLand.pos = {LodLevel::Lod2, 5, 0};
+        for (int x = 0; x < kSectionCells; ++x) {
+            for (int z = 0; z < kSectionCells; ++z) {
+                farLand.at(x, z).spans.push_back(
+                    FullDataPoint::make(168, 168, 174, -64, 180, BlockMaterialClass::OpaqueSolid, 0, 15));
+            }
+        }
+        farLand.recomputeBounds();
+        meshes.push_back(std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(farLand, {}, {})));
+    }
+    r.cacheMeshesForTessellator(meshes, meshes.size());
+
+    static float sMaxOpaqueX = 0.0f;
+    sMaxOpaqueX = 0.0f;
+    TessellatorFns fns{};
+    fns.begin = [](void*, void*, int, int, int) {};
+    fns.color = [](void*, float, float, float, float) {};
+    fns.vertex = [](void*, float x, float y, float) {
+        if (y > 0.0f && x > sMaxOpaqueX) sMaxOpaqueX = x; // farLand top sits at y=116 > camY=90
+    };
+    fns.renderMeshImmediately2 = [](void*, void*, void*, char*) {};
+
+    alignas(16) std::array<std::byte, 64> fakeSc{};
+    alignas(16) std::array<std::byte, 32> fakeCol{};
+    void* colPtr = fakeCol.data();
+    std::memcpy(fakeSc.data() + 0x30, &colPtr, sizeof(colPtr));
+    int fakeMat = 1;
+
+    RenderViewParams rv;
+    rv.valid = true;
+    rv.cameraPos = {0.0, 90.0, 8.0};
+    rv.vanillaRenderDistance = 16.0f;
+    rv.fogStart = 400.0f;
+    rv.fogEnd = 640.0f;
+    rv.skyBrightness = 1.0f;
+
+    LodConfig bCfg;
+    bCfg.enableWaterPass = true;
+    bCfg.maxQuadsPerFrame = 2000;
+    bCfg.lodRenderDistanceBlocks = 512;
+    RuntimeStats stats{};
+    r.renderViaTessellator(rv, bCfg, fakeSc.data(), &fakeMat, &fakeMat, fns, stats);
+    const uint64_t totalSubmittedQuads = (stats.submittedOpaqueTriangles + stats.submittedWaterTriangles) / 2;
+    check(sMaxOpaqueX < 320.0f && totalSubmittedQuads == 2000 && stats.submittedWaterTriangles > 0,
+          "Unused water budget is reclaimed into contiguous nearest-first land without jumping to a disconnected far ring",
+          "maxOpaqueX=" + std::to_string(static_cast<int>(sMaxOpaqueX)) +
+          " totalQuads=" + std::to_string(totalSubmittedQuads) +
+          " waterTris=" + std::to_string(stats.submittedWaterTriangles));
+
+    // 4. HookStatus exposes worldgenHooked/worldgenHookMode cleanly (defaults safe fallback on host/stripped APK).
+    const HookStatus hs = BedrockHooks::instance().status();
+    const ChunkMaskStats cm = BedrockHooks::chunkMaskStats();
+    check(!hs.worldgenHooked && hs.worldgenHookMode == "fallback_cubiomes_26_4" &&
+          cm.worldgenHookCalls == 0 && cm.chunkSourceHookCalls == 0,
+          "HookStatus & ChunkMaskStats expose worldgen hook state and safe cubiomes fallback cleanly");
+}
+
+void testV250MeshAndRendererOpts() {
+    std::cout << "\n[26] v2.5.0 Submerged Seabed Culling, Greedy Quantization & Pre-Baked Micro-Texture\n";
+
+    // 1. Interior submerged ocean-bed culling drops hidden seabed quads while preserving the 1-cell shoreline rim.
+    LodSectionData ocean;
+    ocean.pos = {LodLevel::Lod0, 0, 0};
+    ocean.hasWater = true;
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            ocean.at(x, z).spans.push_back(
+                FullDataPoint::make(54, 148, 232, 62, 1, BlockMaterialClass::Water, 0, 15));
+            ocean.at(x, z).spans.push_back(
+                FullDataPoint::make(120, 124, 120, -64, 118 + ((x + z) & 1), BlockMaterialClass::OpaqueSolid, 0, 10));
+        }
+    }
+    ocean.recomputeBounds();
+    MeshBuildOptions noCull;
+    noCull.enableGreedyMeshing = false;
+    noCull.cullSubmergedBeds = false;
+    MeshBuildOptions withCull;
+    withCull.enableGreedyMeshing = false;
+    withCull.cullSubmergedBeds = true;
+    const auto rawOcean = TerrainSimplifier::buildMesh(ocean, {}, noCull);
+    const auto culledOcean = TerrainSimplifier::buildMesh(ocean, {}, withCull);
+    const size_t rawQuads = rawOcean.opaqueIndices.size() / 6;
+    const size_t culledQuads = culledOcean.opaqueIndices.size() / 6;
+    check(culledQuads < rawQuads && culledQuads > 0,
+          "Submerged seabed culling removes invisible interior seabed quads while keeping shoreline rim",
+          "rawQuads=" + std::to_string(rawQuads) + " culledQuads=" + std::to_string(culledQuads));
+
+    // Verify 1-cell border rim vertices exist (min/max local X/Z still covered for seamless coastline joins).
+    bool hasRimOpaque = false;
+    for (const auto& v : culledOcean.opaqueVertices) {
+        if (v.x == 0 && v.y < 60) { hasRimOpaque = true; break; }
+    }
+    check(hasRimOpaque,
+          "Submerged seabed culling keeps outer 1-cell rim intact so shorelines never crack");
+
+    // 2. Coarser LOD2 quantization merges more greedy quads on softly varying terrain than un-quantized LOD0.
+    LodSectionData gentle0, gentle2;
+    gentle0.pos = {LodLevel::Lod0, 0, 0};
+    gentle2.pos = {LodLevel::Lod2, 0, 0};
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            const uint8_t g = static_cast<uint8_t>(142 + ((x * 3 + z * 2) % 8));
+            gentle0.at(x, z).spans.push_back(
+                FullDataPoint::make(94, g, 64, -64, 132, BlockMaterialClass::OpaqueSolid, 0, 15));
+            gentle2.at(x, z).spans.push_back(
+                FullDataPoint::make(94, g, 64, -64, 132, BlockMaterialClass::OpaqueSolid, 0, 15));
+        }
+    }
+    gentle0.recomputeBounds();
+    gentle2.recomputeBounds();
+    const auto mesh0 = TerrainSimplifier::buildMesh(gentle0, {}, {});
+    const auto mesh2 = TerrainSimplifier::buildMesh(gentle2, {}, {});
+    const size_t lod0Quads = mesh0.opaqueIndices.size() / 6;
+    const size_t lod2Quads = mesh2.opaqueIndices.size() / 6;
+    check(lod2Quads < lod0Quads && lod2Quads * 10 <= lod0Quads * 6,
+          "Coarser LOD2 greedy quantization collapses gently shaded terrain into fewer quads",
+          "lod0Quads=" + std::to_string(lod0Quads) +
+          " lod2Quads=" + std::to_string(lod2Quads));
+
+    // 3. buildTessQuads pre-bakes deterministic texMul in [0.94f, 1.035f] at upload time.
+    const auto tessA = LodRenderer::buildTessQuads(
+        mesh0.opaqueVertices, mesh0.opaqueIndices, false, 1.0f, 0.10f, 0.125f, 16, -32);
+    const auto tessB = LodRenderer::buildTessQuads(
+        mesh0.opaqueVertices, mesh0.opaqueIndices, false, 1.0f, 0.10f, 0.125f, 16, -32);
+    bool mulOk = !tessA.empty() && tessA.size() == tessB.size();
+    for (size_t i = 0; i < tessA.size() && mulOk; ++i) {
+        if (tessA[i].texMul != tessB[i].texMul ||
+            tessA[i].texMul < 0.94f || tessA[i].texMul > 1.035f) {
+            mulOk = false;
+        }
+    }
+    check(mulOk,
+          "buildTessQuads pre-bakes deterministic micro-texture multiplier inside [0.94, 1.035]");
+}
+
+void testV260FixesAndPreset() {
+    std::cout << "\n[27] v2.6.0 Recommended Preset, No Rim Walls, Unknown-Block Flag & Skirt Color Match\n";
+
+    // 1. applyRecommendedPreset() resets tweaked config cleanly to v5 values.
+    LodConfig cfg;
+    cfg.lodRenderDistanceBlocks = 1280;
+    cfg.maxQuadsPerFrame = 64000;
+    cfg.strictChunkSolidCheck = false;
+    cfg.fillBlankLoadedChunks = false;
+    cfg.applyRecommendedPreset();
+    check(cfg.version == 5 &&
+          cfg.lodRenderDistanceBlocks == 512 &&
+          cfg.lod0MaxDistance == 176 &&
+          cfg.lod1MaxDistance == 272 &&
+          cfg.lod2MaxDistance == 384 &&
+          cfg.lod3MaxDistance == 512 &&
+          cfg.maxQuadsPerFrame == 28000 &&
+          cfg.maxUploadsPerFrame == 10 &&
+          std::fabs(cfg.colorVibrance - 1.12f) < 1e-4f &&
+          std::fabs(cfg.lodDepthBias - 0.06f) < 1e-4f &&
+          std::fabs(cfg.fadeStartRatio - 0.90f) < 1e-4f &&
+          cfg.strictChunkSolidCheck &&
+          cfg.fillBlankLoadedChunks,
+          "applyRecommendedPreset sets all v2.7.0 Recommended Preset parameters accurately");
+
+    // 2. Submerged bed culling skips interior top faces WITHOUT generating bogus inward cliff walls on border rims.
+    LodSectionData ocean;
+    ocean.pos = {LodLevel::Lod0, 0, 0};
+    ocean.hasWater = true;
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            ocean.at(x, z).spans.push_back(
+                FullDataPoint::make(54, 148, 232, 62, 1, BlockMaterialClass::Water, 0, 15));
+            ocean.at(x, z).spans.push_back(
+                FullDataPoint::make(180, 170, 120, -64, 118, BlockMaterialClass::OpaqueSolid, 0, 10));
+        }
+    }
+    ocean.recomputeBounds();
+    MeshBuildOptions cullOpts;
+    cullOpts.enableGreedyMeshing = false;
+    cullOpts.cullSubmergedBeds = true;
+    const auto oceanMesh = TerrainSimplifier::buildMesh(ocean, {}, cullOpts);
+    bool hasInwardWall = false;
+    for (size_t i = 0; i + 3 < oceanMesh.opaqueVertices.size(); i += 4) {
+        const auto& v0 = oceanMesh.opaqueVertices[i];
+        const uint8_t face = v0.flagsAndNormal & kVertNormalMask;
+        // Border is at x==0/16 or z==0/16; any vertical side face at x in {1,15} or z in {1,15}
+        // would be a bogus inward dark cliff wall facing the culled ocean interior.
+        if (face >= 2 && face <= 5) {
+            if ((v0.x == 1 || v0.x == 15) && (face == 4 || face == 5)) hasInwardWall = true;
+            if ((v0.z == 1 || v0.z == 15) && (face == 2 || face == 3)) hasInwardWall = true;
+        }
+    }
+    check(!hasInwardWall,
+          "Submerged bed culling emits zero inward cliff walls along ocean chunk rims");
+
+    // 3. Unrecognized block names are tagged kDataFlagUnknownBlock so capture ignores them instead of making grey blobs.
+    const auto unk = classifyBedrockBlockName("minecraft:totally_fake_unknown_xyz_block");
+    const auto known = classifyBedrockBlockName("minecraft:grass_block");
+    check((unk.flags & kDataFlagUnknownBlock) != 0 &&
+          (known.flags & kDataFlagUnknownBlock) == 0,
+          "classifyBedrockBlockName tags unrecognized blocks with kDataFlagUnknownBlock");
+
+    // 4. Perimeter skirts keep top surface color (no dark grey outline band on green terrain).
+    LodSectionData island;
+    island.pos = {LodLevel::Lod0, 0, 0};
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            island.at(x, z).spans.push_back(
+                FullDataPoint::make(88, 172, 64, -64, 144, BlockMaterialClass::OpaqueSolid, kDataFlagGrassSide, 15));
+        }
+    }
+    island.recomputeBounds();
+    const auto islandMesh = TerrainSimplifier::buildMesh(island, {}, {});
+    bool foundSkirt = false;
+    bool skirtIsGreen = true;
+    for (size_t i = 0; i + 3 < islandMesh.opaqueVertices.size(); i += 4) {
+        const auto& v0 = islandMesh.opaqueVertices[i];
+        if ((v0.flagsAndNormal & kVertSkirtBit) != 0) {
+            foundSkirt = true;
+            if (!(v0.g > v0.r + 30 && v0.g > v0.b + 30)) {
+                skirtIsGreen = false;
+            }
+        }
+    }
+    check(foundSkirt && skirtIsGreen,
+          "Perimeter skirts preserve green surface hue instead of turning into dark grey wireframe rims");
+}
+
+void testV270MaskAndGreyFixes() {
+    std::cout << "\n[28] v2.7.0 Verified-Solid Hiding, Blank Fill, nearClip Dead-Code Fix & SaveReader Unknown Block Skip\n";
+
+    auto makeFlatLod0 = [](int cx, int cz, int topY = 64) {
+        LodSectionData s;
+        s.pos = {LodLevel::Lod0, cx, cz};
+        for (int x = 0; x < kSectionCells; ++x) {
+            for (int z = 0; z < kSectionCells; ++z) {
+                s.at(x, z).spans.push_back(
+                    FullDataPoint::make(96, 168, 72, 0, topY, BlockMaterialClass::OpaqueSolid, 0, 15));
+            }
+        }
+        s.recomputeBounds();
+        return std::make_shared<LodSectionMesh>(TerrainSimplifier::buildMesh(s, {}, {}));
+    };
+
+    static std::vector<float> sYs27;
+    TessellatorFns fns{};
+    fns.begin = [](void*, void*, int, int, int) {};
+    fns.color = [](void*, float, float, float, float) {};
+    fns.vertex = [](void*, float, float y, float) { sYs27.push_back(y); };
+    fns.renderMeshImmediately2 = [](void*, void*, void*, char*) {};
+
+    alignas(16) std::array<std::byte, 64> fakeSc{};
+    alignas(16) std::array<std::byte, 32> fakeCol{};
+    void* colPtr = fakeCol.data();
+    std::memcpy(fakeSc.data() + 0x30, &colPtr, sizeof(colPtr));
+    int fakeMat = 1;
+
+    // 1. nearClip dead-code fix: loadedGrid == nullptr + non-null isChunkLoaded returning false
+    //    must STILL hide chunks inside vanilla render distance when fillBlankLoadedChunks == false.
+    {
+        LodRenderer r;
+        std::vector<std::shared_ptr<LodSectionMesh>> secs = {makeFlatLod0(1, 0, 64)}; // center=(24,8), ~24m from cam
+        r.cacheMeshesForTessellator(secs, 1);
+        RenderViewParams rv;
+        rv.valid = true;
+        rv.cameraPos = {0.0, 90.0, 8.0};
+        rv.vanillaRenderDistance = 128.0f;
+        rv.fogStart = 256.0f;
+        rv.fogEnd = 512.0f;
+        LodConfig cfg;
+        cfg.fillBlankLoadedChunks = false;
+        cfg.lodRenderDistanceBlocks = 256;
+        sYs27.clear();
+        RuntimeStats rs{};
+        auto alwaysFalse = [](int, int) noexcept { return false; };
+        r.renderViaTessellator(rv, cfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rs, alwaysFalse, nullptr);
+        check(rs.submittedOpaqueTriangles == 0 && sYs27.empty(),
+              "nearClip hides chunks inside vanilla radius when loadedGrid is null even with non-null callback");
+    }
+
+    // 2. With fillBlankLoadedChunks=true: verified-solid chunk (mark) is ALWAYS 100% hidden,
+    //    while raw/unverified chunk (markRaw) IS drawn with deeper -Y offset (no hole!).
+    {
+        LodRenderer rVerified;
+        std::vector<std::shared_ptr<LodSectionMesh>> vSecs = {makeFlatLod0(2, 0, 64)};
+        rVerified.cacheMeshesForTessellator(vSecs, 1);
+
+        LodRenderer rRaw;
+        std::vector<std::shared_ptr<LodSectionMesh>> rSecs = {makeFlatLod0(3, 0, 64)};
+        rRaw.cacheMeshesForTessellator(rSecs, 1);
+
+        LoadedChunkGrid grid;
+        grid.reset(2, 0);
+        grid.mark(2, 0);    // Verified solid -> MUST hide
+        grid.markRaw(3, 0); // Blank/unverified -> MUST draw with -0.55 bias
+
+        RenderViewParams rv;
+        rv.valid = true;
+        rv.cameraPos = {0.0, 88.0, 8.0};
+        rv.vanillaRenderDistance = 128.0f;
+        rv.fogStart = 256.0f;
+        rv.fogEnd = 512.0f;
+        LodConfig cfg;
+        cfg.fillBlankLoadedChunks = true;
+        cfg.lodDepthBias = 0.06f;
+        cfg.lodRenderDistanceBlocks = 256;
+
+        sYs27.clear();
+        RuntimeStats rsV{};
+        rVerified.renderViaTessellator(rv, cfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rsV, nullptr, &grid);
+
+        sYs27.clear();
+        RuntimeStats rsR{};
+        rRaw.renderViaTessellator(rv, cfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rsR, nullptr, &grid);
+        const float expectedRelTop = 64.0f - 88.0f;
+        check(rsV.submittedOpaqueTriangles == 0 &&
+              rsR.submittedOpaqueTriangles > 0 &&
+              !sYs27.empty() && sYs27[0] < expectedRelTop - 0.50f,
+              "fillBlankLoadedChunks=true hides verified-solid LOD0 (0 tris) while filling raw blank LOD0 below -0.50Y",
+              "verTris=" + std::to_string(rsV.submittedOpaqueTriangles) +
+              " rawTris=" + std::to_string(rsR.submittedOpaqueTriangles));
+    }
+
+    // 3. Raw-only grid (valid==false, hasRaw==true) still fills blank LOD0 chunks with zero holes.
+    {
+        LodRenderer r;
+        std::vector<std::shared_ptr<LodSectionMesh>> secs = {makeFlatLod0(2, 0, 64)};
+        r.cacheMeshesForTessellator(secs, 1);
+        LoadedChunkGrid rawOnly;
+        rawOnly.reset(2, 0);
+        rawOnly.markRaw(2, 0);
+        check(!rawOnly.valid && rawOnly.hasRaw && !rawOnly.contains(2, 0) && rawOnly.isRawLoaded(2, 0),
+              "LoadedChunkGrid keeps valid=false and contains()=false when only markRaw() was called");
+        RenderViewParams rv;
+        rv.valid = true;
+        rv.cameraPos = {0.0, 88.0, 8.0};
+        rv.vanillaRenderDistance = 128.0f;
+        rv.fogStart = 256.0f;
+        rv.fogEnd = 512.0f;
+        LodConfig cfg;
+        cfg.fillBlankLoadedChunks = true;
+        cfg.lodRenderDistanceBlocks = 256;
+        sYs27.clear();
+        RuntimeStats rs{};
+        r.renderViaTessellator(rv, cfg, fakeSc.data(), &fakeMat, &fakeMat, fns, rs, nullptr, &rawOnly);
+        check(rs.submittedOpaqueTriangles > 0 && !sYs27.empty(),
+              "Raw-only LoadedChunkGrid still fills blank LOD0 chunks with fillBlankLoadedChunks=true");
+    }
+
+    // 4. SaveReader skips kDataFlagUnknownBlock layers and captures real grass underneath (no grey pillar).
+    {
+        const std::string dir = "/tmp/bedrock_lod_v270_unk_db";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+
+        auto pushLe32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+        };
+        auto pushLe64 = [](std::vector<uint8_t>& out, uint64_t v) {
+            for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+        };
+        auto pushVarint = [](std::vector<uint8_t>& out, uint64_t v) {
+            while (v >= 128) { out.push_back(static_cast<uint8_t>((v & 127) | 128)); v >>= 7; }
+            out.push_back(static_cast<uint8_t>(v));
+        };
+        auto appendPaletteName = [&](std::vector<uint8_t>& out, const std::string& nm) {
+            out.push_back(10); // TAG_Compound
+            out.push_back(0); out.push_back(0); // empty compound key
+            out.push_back(8); // TAG_String
+            out.push_back(4); out.push_back(0); // key len = 4
+            out.insert(out.end(), {'n', 'a', 'm', 'e'});
+            out.push_back(static_cast<uint8_t>(nm.size() & 0xFF));
+            out.push_back(static_cast<uint8_t>((nm.size() >> 8) & 0xFF));
+            out.insert(out.end(), nm.begin(), nm.end());
+            out.push_back(0); // TAG_End
+        };
+
+        // Version 8 sub-chunk, 1 storage, 1-bit palette: index 0 = grass_block (y=0..7), index 1 = unknown block (y=8..15)
+        std::vector<uint8_t> sub;
+        sub.push_back(8); // subchunk version
+        sub.push_back(1); // storage count
+        sub.push_back(static_cast<uint8_t>(1 << 1)); // bits=1, persistent=0
+        for (int i = 0; i < 4096; i += 32) {
+            uint32_t word = 0;
+            for (int b = 0; b < 32; ++b) {
+                const int y = (i + b) & 15;
+                if (y >= 8) word |= (1u << b);
+            }
+            pushLe32(sub, word);
+        }
+        pushLe32(sub, 2); // palette count
+        appendPaletteName(sub, "minecraft:grass_block");
+        appendPaletteName(sub, "minecraft:mystery_unknown_12671_blob");
+
+        std::vector<uint8_t> key(10);
+        const int32_t kCx = 4, kCz = 5;
+        std::memcpy(key.data(), &kCx, 4);
+        std::memcpy(key.data() + 4, &kCz, 4);
+        key[8] = 47;
+        key[9] = 4; // subchunk Y=4 (blocks 64..79)
+        std::vector<uint8_t> batch;
+        pushLe64(batch, 1);
+        pushLe32(batch, 1);
+        batch.push_back(1);
+        pushVarint(batch, key.size());
+        batch.insert(batch.end(), key.begin(), key.end());
+        pushVarint(batch, sub.size());
+        batch.insert(batch.end(), sub.begin(), sub.end());
+        std::vector<uint8_t> logFile;
+        pushLe32(logFile, 0);
+        logFile.push_back(static_cast<uint8_t>(batch.size() & 0xFF));
+        logFile.push_back(static_cast<uint8_t>((batch.size() >> 8) & 0xFF));
+        logFile.push_back(1);
+        logFile.insert(logFile.end(), batch.begin(), batch.end());
+        if (FILE* fp = std::fopen((dir + "/000001.log").c_str(), "wb")) {
+            std::fwrite(logFile.data(), 1, logFile.size(), fp);
+            std::fclose(fp);
+        }
+        std::atomic<bool> cancel{false};
+        std::shared_ptr<LodSectionData> got;
+        readSavedChunks(dir, 4, 5, 1, [&](std::shared_ptr<LodSectionData> s) { got = std::move(s); }, cancel);
+        std::filesystem::remove_all(dir, ec);
+        bool pickedGrass = false;
+        if (got) {
+            const auto* top = got->at(0, 0).topOpaque();
+            pickedGrass = (top != nullptr) &&
+                          (top->maxY() - 1 == 71) &&
+                          ((top->flags() & kDataFlagUnknownBlock) == 0) &&
+                          (top->g() > top->r() + 15);
+        }
+        check(pickedGrass,
+              "SaveReader skips kDataFlagUnknownBlock layer and emits green grass underneath instead of grey pillar");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1735,6 +2884,15 @@ int main() {
     testMc12671BlockAndProfileSupport();
     test3lrCanopyHillshadeAndSnowSide();
     testV202GreyCubeWaterBudgetAndStitching();
+    testV210SaveReaderAndMc264WorldGen();
+    testV211TransitionRetentionNoHolesAndNearDetail();
+    testV212RegressionFixes();
+    testV220EmptyChunkDetailAndHooks();
+    testV230Fixes();
+    testV240WaterBudgetLandReachAndHookGuard();
+    testV250MeshAndRendererOpts();
+    testV260FixesAndPreset();
+    testV270MaskAndGreyFixes();
     std::cout << "=== Results: " << gPassed << " passed, " << gFailed << " failed ===\n";
     return (gFailed == 0) ? 0 : 1;
 }

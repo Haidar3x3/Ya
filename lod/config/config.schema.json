@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "BedrockLOD Settings",
-  "description": "v2.0.1 (MC 1.26.71 / 26.71) Mobile Terrain Level-of-Detail system for LeviLauncher (rich Bedrock biome palette, biome-tinted live capture, procedural voxel micro-texture, balanced radial LOD priority).",
+  "description": "v2.7.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) Fixes verified-solid hiding with fillBlankLoadedChunks ON, nearClip dead-code bug, unknown grey blocks in save reader/live capture, and clears stale .blod cache on upgrade.",
   "type": "object",
   "properties": {
     "version": { "type": "integer", "title": "Config Version", "readOnly": true },
     "enabled": { "type": "boolean", "title": "Enable LOD Rendering", "description": "Master toggle for distant terrain LOD rendering." },
-    "lodRenderDistanceBlocks": { "type": "integer", "title": "Max LOD Distance (blocks)", "minimum": 128, "maximum": 1536 },
+    "lodRenderDistanceBlocks": { "type": "integer", "title": "Max LOD Distance (blocks)", "minimum": 128, "maximum": 4096 },
     "lod0MaxDistance": { "type": "integer", "title": "LOD 0 Max Distance", "minimum": 64, "maximum": 1024 },
     "lod1MaxDistance": { "type": "integer", "title": "LOD 1 Max Distance", "minimum": 128, "maximum": 1536 },
     "lod2MaxDistance": { "type": "integer", "title": "LOD 2 Max Distance", "minimum": 192, "maximum": 2048 },
@@ -19,8 +19,6 @@
     "caveCullingHeight": { "type": "integer", "title": "Cave Cull Height (Y)", "minimum": -64, "maximum": 256 },
     "enableWaterPass": { "type": "boolean", "title": "Translucent Water Pass" },
     "enableFogHandover": { "type": "boolean", "title": "Atmospheric Fog Hand-over" },
-    "enableHeightFog": { "type": "boolean", "title": "Elevation Height Fog" },
-    "enableNoiseTexture": { "type": "boolean", "title": "LOD Noise Micro-Texture" },
     "enableDitherTransition": { "type": "boolean", "title": "Ordered Dither Fade" },
     "enableMicroTexture": { "type": "boolean", "title": "Voxel Micro-Texture Detail" },
     "colorVibrance": { "type": "number", "title": "Color Vibrance", "minimum": 0.80, "maximum": 1.40 },

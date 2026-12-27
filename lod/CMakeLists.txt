@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.2.3 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.7.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -154,7 +154,12 @@ else()
     target_compile_options(bedrock_lod_core PRIVATE -O2 -Wall -Wextra)
 
     find_package(Threads REQUIRED)
-    target_link_libraries(bedrock_lod_core PUBLIC cubiomes_core m z Threads::Threads ${CMAKE_DL_LIBS})
+    find_package(ZLIB)
+    if(ZLIB_FOUND)
+        target_link_libraries(bedrock_lod_core PUBLIC cubiomes_core m ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+    else()
+        target_link_libraries(bedrock_lod_core PUBLIC cubiomes_core m z Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
 
     add_executable(lod_tests tests/lod_tests.cpp)
     target_link_libraries(lod_tests PRIVATE bedrock_lod_core)

@@ -25,13 +25,18 @@ struct HookProfile {
     std::string clientInstanceUpdateSignature;
     int         clientInstanceUpdateOffset{-36};
     std::string clientInstanceVtableSignature;
-    int         clientInstanceUpdateSlot{11};
     std::string clientInstanceGetLocalPlayerSignature;
     std::string clientInstanceGetRegionSignature;
     std::string blockSourceGetBlockSignature;
     std::string blockSourceGetChunkSignature;
     std::string blockSourceGetDimensionIdSignature;
+    std::string overworldGeneratorMultinoiseSignature;
+    std::string chunkSourceLoadChunkSignature;
     std::string clientInstanceTypeInfo{"14ClientInstance"};
+    int         blockBlockTypeOffset{0x68};
+    int         blockTypeNameInfoOffset{0x88};
+    int         nameInfoFullNameOffset{0x48};
+    int         hashedStringStringOffset{0x8};
     int         getRenderDistanceVtableSlot{-1};
     int         getCameraPosVtableSlot{-1};
     bool        verified{true};
@@ -58,6 +63,9 @@ struct HookStatus {
     bool        chunkCaptureReady{false};
     bool        chunkCaptureHooked{false};
     bool        dimensionIdReady{false};
+    bool        worldgenSymbolProbed{false};
+    bool        worldgenHooked{false};
+    bool        chunkSourceHooked{false};
     int         currentDimensionId{0};
     uint64_t    worldRenderFrames{0};
     uint64_t    clientTicks{0};
@@ -65,6 +73,7 @@ struct HookStatus {
     float       lastVanillaFogStart{96.0f};
     float       lastVanillaFogEnd{128.0f};
     std::string detectedGameVersion{"unknown"};
+    std::string worldgenHookMode{"fallback_cubiomes_26_4"};
     std::string statusDetail;
 };
 
@@ -83,6 +92,37 @@ ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept;
 /// Returns true for tiny surface clutter (flowers, tall grass, snow layers, rails, etc.)
 /// that should be skipped during top-surface LOD probing to avoid floating spikes.
 bool isNonTerrainClutterName(const std::string& fullName) noexcept;
+
+/// Input summary of a sparse 5-column chunk terrain probe (host-testable).
+struct ChunkTerrainProbeSample {
+    int  surfaceHits{0};      ///< Columns with solid/water above deep void (y > -55).
+    int  deepOnlyHits{0};     ///< Columns that only hit blocks at y <= -55 (e.g. bedrock placeholder or superflat).
+    int  unreadableHits{0};   ///< Non-null block pointers whose name could not be decoded.
+    bool allowDeepSurface{false}; ///< True for Nether/End or superflat worlds where low Y is real surface.
+};
+
+/// Evaluates whether a chunk holds genuinely populated real terrain (safe to mask out LOD).
+/// Prevents both empty-chunk holes (deep placeholder hits) and all-chunk overlap when block-name offsets shift.
+bool classifyChunkTerrainProbe(const ChunkTerrainProbeSample& sample, bool pointerFallbackActive) noexcept;
+
+/// Returns true when unreadable block names heavily outnumber decoded names so pointer-based
+/// chunk masking activates instead of letting a single stray decoded token blind anti-clipping.
+bool shouldActivatePointerFallback(uint64_t decodedNames, uint64_t unreadableNames) noexcept;
+
+/// Live chunk-mask & probe health metrics written to bedrock_lod.log.
+struct ChunkMaskStats {
+    uint32_t loadedMasked{0};
+    uint32_t verifiedChunks{0};
+    uint32_t emptyChunksSkipped{0};
+    uint32_t scanRadiusChunks{0};
+    uint64_t decodedNameCount{0};
+    uint64_t unreadableNameCount{0};
+    uint64_t worldgenHookCalls{0};
+    uint64_t chunkSourceHookCalls{0};
+    bool     airHintReady{false};
+    bool     pointerFallbackActive{false};
+    std::string sampleBlockName;
+};
 
 /// Checks if world block coordinate (wx, wz) belongs to a chunk currently loaded in vanilla Minecraft.
 using LoadedChunkPredicate = std::function<bool(int chunkX, int chunkZ)>;
@@ -135,6 +175,9 @@ public:
 
     /// Clears captured-chunk scan history so nearby chunks will be re-sampled fresh.
     static void resetCapturedHistory() noexcept;
+
+    /// Snapshots live empty-chunk / overlap-masking diagnostics for bedrock_lod.log.
+    static ChunkMaskStats chunkMaskStats() noexcept;
 
     HookStatus status() const noexcept { return mStatus; }
     static HookProfile defaultProfile();

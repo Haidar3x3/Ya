@@ -36,6 +36,7 @@ struct MeshBuildOptions {
     bool  enableCaveCulling{true};
     int   caveCullingHeight{48};
     bool  enableWaterPass{true};
+    bool  cullSubmergedBeds{true}; // Skips invisible opaque seabed columns fully surrounded by water
     int   skirtDepthBlocks{8}; // Downward border skirt depth to hide LOD cracks
     float colorSaturation{1.0f};
 };

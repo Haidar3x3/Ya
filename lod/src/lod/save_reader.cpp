@@ -163,6 +163,7 @@ void applyBatch(const Bytes& batch, Scan& scan) {
 void scanLog(const Bytes& file, Scan& scan) {
     constexpr size_t kBlock = 32768;
     Bytes joined;
+    bool openRecord = false;
     for (size_t base = 0; base < file.size(); base += kBlock) {
         In in{file.data() + base, file.data() + std::min(file.size(), base + kBlock)};
         while (in.left() >= 7) {
@@ -171,9 +172,22 @@ void scanLog(const Bytes& file, Scan& scan) {
             const uint8_t type = static_cast<uint8_t>(in.le(1));
             if (type == 0 || len > in.left()) break;  // padding or unfinished tail
             const uint8_t* data = in.take(len);
-            if (type == 1 || type == 2) joined.clear();
-            joined.insert(joined.end(), data, data + len);
-            if (type == 1 || type == 4) applyBatch(joined, scan);
+            if (type == 1) {
+                joined.assign(data, data + len);
+                openRecord = false;
+                try { applyBatch(joined, scan); } catch (const std::exception&) {}
+            } else if (type == 2) {
+                joined.assign(data, data + len);
+                openRecord = true;
+            } else if (type == 3) {
+                if (openRecord) joined.insert(joined.end(), data, data + len);
+            } else if (type == 4) {
+                if (openRecord) {
+                    joined.insert(joined.end(), data, data + len);
+                    openRecord = false;
+                    try { applyBatch(joined, scan); } catch (const std::exception&) {}
+                }
+            }
         }
     }
 }
@@ -252,8 +266,10 @@ bool decodeSubChunk(const Bytes& data, SubChunk& out) {
 }
 
 bool isAirName(const std::string& n) {
-    return n.empty() || n == "minecraft:air" || n == "minecraft:structure_void" ||
-           n.rfind("minecraft:light_block", 0) == 0 || n == "minecraft:barrier";
+    return n.empty() || n == "minecraft:air" || n == "minecraft:cave_air" || n == "minecraft:void_air" ||
+           n == "minecraft:structure_void" || n.rfind("minecraft:light_block", 0) == 0 ||
+           n == "minecraft:barrier" || n.find("glass") != std::string::npos ||
+           n == "minecraft:iron_bars";
 }
 
 uint8_t shade(uint8_t c, float m) { return static_cast<uint8_t>(std::clamp(static_cast<int>(c * m), 0, 255)); }
@@ -274,7 +290,8 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
                     const std::string& name = it->second.palette[it->second.blocks[x * 256 + z * 16 + y]];
                     if (isAirName(name) || isNonTerrainClutterName(name)) continue;
                     const auto cls = classifyBedrockBlockName(name);
-                    if (cls.material == BlockMaterialClass::Air) continue;
+                    if (cls.material == BlockMaterialClass::Air ||
+                        (cls.flags & kDataFlagUnknownBlock) != 0) continue;
                     const int wy = it->first * 16 + y;
                     if (cls.material == BlockMaterialClass::Water) {
                         if (waterTop < kMinWorldY) { waterTop = wy; water = cls; }
@@ -290,18 +307,21 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
             }
             if (groundY < kMinWorldY && waterTop < kMinWorldY && leafTop < kMinWorldY) continue;
             ++filled;
+            if (leafTop >= kMinWorldY && leafTop > waterTop) {
+                col.spans.push_back(FullDataPoint::make(leaf.r, leaf.g, leaf.b, leafBottom, leafTop - leafBottom + 1,
+                                                        BlockMaterialClass::Foliage, 0, 15, leaf.flags));
+            }
             if (waterTop >= kMinWorldY) {
                 section->hasWater = true;
                 const float depth = std::clamp((waterTop - std::max(groundY, waterTop - 14)) / 14.0f, 0.0f, 1.0f);
                 col.spans.push_back(FullDataPoint::make(shade(water.r, 1.0f - 0.3f * depth), shade(water.g, 1.0f - 0.3f * depth),
                                                         shade(water.b, 1.0f - 0.15f * depth), waterTop, 1,
                                                         BlockMaterialClass::Water, 0, 15, water.flags));
-            } else if (leafTop >= kMinWorldY) {
-                col.spans.push_back(FullDataPoint::make(leaf.r, leaf.g, leaf.b, leafBottom, leafTop - leafBottom + 1,
-                                                        BlockMaterialClass::Foliage, 0, 15, leaf.flags));
             }
             if (groundY >= kMinWorldY) {
-                col.spans.push_back(FullDataPoint::make(ground.r, ground.g, ground.b, kMinWorldY, groundY - kMinWorldY + 1,
+                const float hMul = std::clamp(0.96f + static_cast<float>(groundY - 64) * 0.0014f, 0.90f, 1.10f);
+                col.spans.push_back(FullDataPoint::make(shade(ground.r, hMul), shade(ground.g, hMul), shade(ground.b, hMul),
+                                                        kMinWorldY, groundY - kMinWorldY + 1,
                                                         BlockMaterialClass::OpaqueSolid, 0, 15, ground.flags));
             }
         }
@@ -315,7 +335,8 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
 
 size_t readSavedChunks(const std::string& dbDir, int centerChunkX, int centerChunkZ, int radiusChunks,
                        const std::function<void(std::shared_ptr<LodSectionData>)>& emit,
-                       const std::atomic<bool>& cancel) {
+                       const std::atomic<bool>& cancel,
+                       const std::function<bool(int chunkX, int chunkZ)>& skipChunk) {
     Scan scan{centerChunkX, centerChunkZ, radiusChunks, {}};
     std::error_code ec;
     for (std::filesystem::directory_iterator it(dbDir, ec), end; !ec && it != end; it.increment(ec)) {
@@ -345,6 +366,7 @@ size_t readSavedChunks(const std::string& dbDir, int centerChunkX, int centerChu
     size_t emitted = 0;
     for (const auto& [x, z] : chunks) {
         if (cancel.load()) break;
+        if (skipChunk && skipChunk(x, z)) continue;
         std::map<int, SubChunk> subs;
         for (auto it = scan.found.lower_bound({x, z, -128});
              it != scan.found.end() && std::get<0>(it->first) == x && std::get<1>(it->first) == z; ++it) {

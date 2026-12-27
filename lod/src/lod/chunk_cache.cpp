@@ -235,6 +235,14 @@ bool ChunkCache::contains(const SectionPos& pos) const {
     return mEntries.find(pos) != mEntries.end();
 }
 
+bool ChunkCache::revisionIfCached(const SectionPos& pos, uint64_t& outRevision) const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto it = mEntries.find(pos);
+    if (it == mEntries.end() || !it->second.data) return false;
+    outRevision = it->second.data->revision;
+    return true;
+}
+
 void ChunkCache::remove(const SectionPos& pos) {
     std::lock_guard<std::mutex> lock(mMutex);
     auto it = mEntries.find(pos);

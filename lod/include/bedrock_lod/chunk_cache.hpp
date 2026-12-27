@@ -40,6 +40,7 @@ public:
     std::shared_ptr<const LodSectionData> get(const SectionPos& pos, bool allowDiskLoad = false);
 
     bool contains(const SectionPos& pos) const;
+    bool revisionIfCached(const SectionPos& pos, uint64_t& outRevision) const;
     void remove(const SectionPos& pos);
     void clear();
 
