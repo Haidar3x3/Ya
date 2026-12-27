@@ -1217,7 +1217,7 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
 
     // Crisp step-2 quantization at near rings (LOD0-1) and step-4 at far rings (LOD2-4)
     // preserves subtle biome & slope detail while still enabling strong greedy merging.
-    const int qStep = (pos.level <= LodLevel::Lod1) ? 2 : 4;
+    const int qStep = (pos.level == LodLevel::Lod0) ? 4 : (pos.level == LodLevel::Lod1 ? 8 : 16);
 
     for (int x = 0; x < kSectionCells; ++x) {
         const int wx = baseX + x * step + step / 2;

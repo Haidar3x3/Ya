@@ -645,7 +645,7 @@ void LodRenderer::renderViaTessellator(
     // Wide horizontal FOV frustum cone culling (~110-degree half-angle + section radius)
     // so tablets, ultrawides, and quick camera turns never drop visible side chunks.
     const bool cullFov = view.hasCameraForward && (std::fabs(view.cameraHorizWeight) > 0.35f);
-    constexpr float kFovCosMargin = -0.35f;
+    constexpr float kFovCosMargin = 0.15f;  // ~80 degrees either side
 
     uint64_t culled = 0;
 

@@ -289,8 +289,8 @@ void LodManager::update(const Vec3d& cameraPos, float vanillaRenderDistanceBlock
 
     // Keep LOD0 crisp around vanilla chunks (~48 blocks beyond loaded edge) without
     // allowing dynamic quality scaling to shrink LOD1/LOD2 blobs into the player's face.
-    const double t0Floor = std::min(maxDist, vanillaBase + 48.0);
-    const double t0 = std::max(t0Floor, std::min(maxDist * 0.72, std::max(cfg.lod0MaxDistance * scale, vanillaBase + 48.0)));
+    const double t0Floor = std::min(maxDist, vanillaBase + 16.0);
+    const double t0 = std::max(t0Floor, std::min(maxDist * 0.72, std::max(cfg.lod0MaxDistance * scale, vanillaBase + 16.0)));
     const double t1 = std::min(maxDist * 0.82, std::max(cfg.lod1MaxDistance * scale, t0 + 64.0));
     const double t2 = std::min(maxDist * 0.91, std::max(cfg.lod2MaxDistance * scale, t1 + 64.0));
     const double t3 = std::min(maxDist * 0.97, std::max(cfg.lod3MaxDistance * scale, t2 + 48.0));
