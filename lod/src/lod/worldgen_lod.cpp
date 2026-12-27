@@ -449,6 +449,20 @@ bool readBedrockLevelDatFile(const std::string& filePath, BedrockLevelDatInfo& o
     return true;
 }
 
+// The game keeps the open world's LevelDB files open, so /proc/self/fd names it exactly,
+// wherever the launcher stores it.
+static std::string openWorldDir() {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc/self/fd", ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code linkEc;
+        const std::string target = std::filesystem::read_symlink(it->path(), linkEc).string();
+        if (linkEc || target.find("minecraftWorlds/") == std::string::npos) continue;
+        const size_t db = target.rfind("/db/");
+        if (db != std::string::npos) return target.substr(0, db);
+    }
+    return {};
+}
+
 std::vector<std::string> candidateMinecraftWorldsDirs(const std::string& modConfigDir,
                                                       const std::string& modDataDir) {
     std::vector<std::string> dirs;
@@ -468,6 +482,8 @@ std::vector<std::string> candidateMinecraftWorldsDirs(const std::string& modConf
             cur = cur.parent_path();
         }
     };
+    const std::string open = openWorldDir();
+    if (!open.empty()) pushUnique(std::filesystem::path(open).parent_path().string());
     walkAncestors(modDataDir);
     walkAncestors(modConfigDir);
 
@@ -484,6 +500,10 @@ BedrockLevelDatInfo detectLatestWorldLevelDat(const std::vector<std::string>& wo
     BedrockLevelDatInfo best{};
     std::filesystem::file_time_type bestMtime{};
     bool hasBest = false;
+
+    const std::string open = openWorldDir();
+    if (!open.empty() && readBedrockLevelDatFile(open + "/level.dat", best)) return best;
+    best = {};
 
     for (const auto& dir : worldsDirs) {
         std::error_code ec;

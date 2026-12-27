@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <sstream>
 
 #if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
@@ -149,6 +150,46 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
 
 } // namespace
 
+namespace {
+
+// Settings the user changed in the menu live next to the worlds, outside the mod folder,
+// so they survive updating or deleting the mod. Untouched settings follow the new defaults.
+std::string gUserSettingsPath;
+
+std::map<std::string, std::string> readUserSettings() {
+    std::map<std::string, std::string> out;
+    std::ifstream in(gUserSettingsPath);
+    for (std::string line; std::getline(in, line);) {
+        const size_t q1 = line.find('"');
+        const size_t q2 = (q1 == std::string::npos) ? q1 : line.find('"', q1 + 1);
+        const size_t colon = (q2 == std::string::npos) ? q2 : line.find(':', q2);
+        if (colon == std::string::npos) continue;
+        std::string value = line.substr(colon + 1);
+        while (!value.empty() && (value.back() == ',' || value.back() == ' ' || value.back() == '\r')) value.pop_back();
+        while (!value.empty() && value.front() == ' ') value.erase(0, 1);
+        out[line.substr(q1 + 1, q2 - q1 - 1)] = value;
+    }
+    return out;
+}
+
+void rememberUserSetting(std::string_view key, std::string_view value) {
+    auto all = readUserSettings();
+    const std::string v(value);
+    const bool raw = v == "true" || v == "false" ||
+                     (!v.empty() && v.find_first_not_of("-.0123456789") == std::string::npos &&
+                      key != "worldSeedOverride");
+    all[std::string(key)] = raw ? v : "\"" + v + "\"";
+    std::ofstream out(gUserSettingsPath, std::ios::trunc);
+    out << "{\n";
+    size_t n = 0;
+    for (const auto& [k, val] : all) {
+        out << "  \"" << k << "\": " << val << (++n < all.size() ? ",\n" : "\n");
+    }
+    out << "}\n";
+}
+
+} // namespace
+
 BedrockLodMod& BedrockLodMod::instance() {
     static BedrockLodMod inst;
     return inst;
@@ -197,6 +238,32 @@ bool BedrockLodMod::load() {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
     }
 
+    gUserSettingsPath = mDataDir + "/user_settings.json";
+    for (const auto& worlds : candidateMinecraftWorldsDirs(mConfigDir, mDataDir)) {
+        if (std::filesystem::is_directory(worlds, ec)) {
+            gUserSettingsPath =
+                (std::filesystem::path(worlds).parent_path() / "bedrock_lod_settings.json").string();
+            break;
+        }
+    }
+    {
+        const auto user = readUserSettings();
+        if (!user.empty()) {
+            mConfig.loadFromFile(gUserSettingsPath);
+            const auto it = user.find("lodRenderDistanceBlocks");
+            if (it != user.end()) {
+                const int maxD = std::clamp(std::atoi(it->second.c_str()), 128, 4096);
+                mConfig.lodRenderDistanceBlocks = maxD;
+                mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 160, 384);
+                mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 52 / 100);
+                mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 74 / 100);
+                mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 92 / 100);
+            }
+        }
+    }
+    // eglSwapBuffers is unsafe next to RenderDragon/Vulkan.
+    mConfig.enableEglHook = false;
+
     const std::string profilePath = mConfigDir + "/" + mConfig.hookProfilePath;
     bool rewriteProfile = !std::filesystem::exists(profilePath);
     if (!rewriteProfile) {
@@ -230,7 +297,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.1 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -373,6 +440,7 @@ void BedrockLodMod::registerModMenu() {
 
     auto onToggleFn = [this](std::string_view, bool enabled) {
         mConfig.enabled = enabled;
+        rememberUserSetting("enabled", enabled ? "true" : "false");
         applyConfigChange(false);
         BedrockHooks::instance().appendDiagLog(
             std::string("[modmenu] enabled -> ") + (enabled ? "true" : "false"));
@@ -380,6 +448,12 @@ void BedrockLodMod::registerModMenu() {
 
     auto onConfigFn = [this](std::string_view, std::string_view key, std::string_view value) {
         bool rescaleRings = false;
+        if (key == "applyRecommendedPreset") {
+            std::error_code removeEc;
+            std::filesystem::remove(gUserSettingsPath, removeEc);
+        } else if (key != "clearLodCache") {
+            rememberUserSetting(key, value);
+        }
         if (key == "lodRenderDistanceBlocks") {
             mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 4096);
             rescaleRings = true;
@@ -496,7 +570,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.0 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.1 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("applyRecommendedPreset", "Apply Recommended Preset", ConfigType::Button, "")
@@ -637,7 +711,11 @@ void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
     const int radius = mConfig.lodRenderDistanceBlocks / 16 + 1;
     mSaveThread = std::thread([this, cx, cz, radius]() {
         const auto info = detectLatestWorldLevelDat(candidateMinecraftWorldsDirs(mConfigDir, mDataDir));
+        if (!info.valid) {
+            BedrockHooks::instance().appendDiagLog("[save] no world found; terrain will use the wrong seed");
+        }
         if (info.valid) {
+            BedrockHooks::instance().appendDiagLog("[save] world=" + info.path + " seed=" + std::to_string(info.seed));
             std::filesystem::path world(info.path);
             if (world.filename() == "level.dat") world = world.parent_path();
             const size_t n = readSavedChunks((world / "db").string(), cx, cz, radius,

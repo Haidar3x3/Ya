@@ -1271,6 +1271,32 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         gObservedMaxChunkRadius.store(std::clamp(maxChunkR, 12, LoadedChunkGrid::kRadius), std::memory_order_relaxed);
         gLoadedVanillaRadiusBlocks.store(static_cast<float>(maxChunkR * 16), std::memory_order_relaxed);
     }
+    // A chunk in memory is not necessarily on screen: Bedrock needs its neighbours before it can
+    // draw it, and stops at the render distance. Hiding LOD there leaves an empty ring.
+    {
+        const float fogEnd = gLastVanillaFogEnd.load(std::memory_order_relaxed);
+        const int drawnR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 1 : LoadedChunkGrid::kRadius;
+        std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
+        LoadedChunkGrid drawnGrid;
+        drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
+        for (const auto& k : fresh) {
+            const int dx = k.x - pcx, dz = k.z - pcz;
+            const bool surrounded = fresh.count({k.x + 1, k.z}) && fresh.count({k.x - 1, k.z}) &&
+                                    fresh.count({k.x, k.z + 1}) && fresh.count({k.x, k.z - 1});
+            const bool inRange = dx * dx + dz * dz <= drawnR * drawnR;
+            const bool nearPlayer = std::abs(dx) <= 2 && std::abs(dz) <= 2;
+            if (nearPlayer || (surrounded && inRange)) {
+                drawn.insert(k);
+                drawnGrid.mark(k.x, k.z);
+            } else {
+                drawnGrid.markRaw(k.x, k.z);
+            }
+        }
+        for (size_t i = 0; i < drawnGrid.cells.size(); ++i) drawnGrid.cells[i] |= freshGrid.cells[i] & LoadedChunkGrid::kCellRaw;
+        drawnGrid.hasRaw = drawnGrid.hasRaw || freshGrid.hasRaw;
+        fresh.swap(drawn);
+        freshGrid = drawnGrid;
+    }
     const bool nowValid = freshGrid.valid;
     {
         std::lock_guard<std::mutex> lock(gLoadedChunksMutex);
@@ -1695,7 +1721,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.1 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
@@ -1887,7 +1913,20 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
     mStatus.tessellatorReady = gTessFns.isComplete();
 
     if (mStatus.tessellatorReady) {
-        const uintptr_t rlAddr = resolveSig("LevelRenderer::render", profile.renderLevelSignature);
+        uintptr_t rlAddr = resolveSig("LevelRenderer::render", profile.renderLevelSignature);
+        // Another mod's inline hook (BedrockTools uses this function) overwrites the first
+        // instructions. Retry without the first 16 bytes of the pattern.
+        if (!rlAddr) {
+            size_t cut = 0;
+            for (int token = 0; token < 16 && cut != std::string::npos; ++token) {
+                cut = profile.renderLevelSignature.find(' ', cut);
+                if (cut != std::string::npos) ++cut;
+            }
+            if (cut != std::string::npos) {
+                rlAddr = resolveSig("LevelRenderer::render (hooked by another mod)",
+                                    profile.renderLevelSignature.substr(cut), -16);
+            }
+        }
         if (rlAddr) {
             pl::memory::FuncPtr orig = nullptr;
             if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(rlAddr),
