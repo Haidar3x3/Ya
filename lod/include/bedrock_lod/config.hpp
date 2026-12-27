@@ -40,7 +40,7 @@ struct LodConfig {
     // Mobile performance budgets
     int         workerThreads{0};            // 0 = auto (half of cores, clamped 1..4)
     int         maxUploadsPerFrame{10};      // GPU/tessellator upload budget per frame (smooth frame times)
-    int         maxQuadsPerFrame{28000};     // Render-thread Tessellator quad cap per frame (contiguous horizon + smooth FPS)
+    int         maxQuadsPerFrame{40000};     // Render-thread Tessellator quad cap per frame (contiguous horizon + smooth FPS)
     int         maxCacheMemoryMB{96};        // CPU LOD cache budget in megabytes
     bool        dynamicQualityScaling{false}; // Adapt LOD distances to stay under targetFrameMs (off by default to prevent near LOD blobs)
     float       targetFrameMs{16.6f};        // 60 FPS target (set 33.3 for 30 FPS battery saver)

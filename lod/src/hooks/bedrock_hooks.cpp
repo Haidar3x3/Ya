@@ -537,6 +537,7 @@ std::atomic<bool>     gStructureScanEnabled{true};
 std::atomic<int>      gCaptureBudgetPerTick{6};
 std::atomic<int>      gLodMaxDistBlocks{640};
 std::atomic<int>      gHideRadiusChunks{5};
+std::atomic<float>    gPlayerY{64.0f};
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
 std::atomic<float>    gLastVanillaFogEnd{128.0f};
@@ -1278,7 +1279,10 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         const float fogEnd = gLastVanillaFogEnd.load(std::memory_order_relaxed);
         const int fogR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 2 : LoadedChunkGrid::kRadius;
         // What the game really draws can be much smaller than what it has loaded.
-        const int drawnR = std::min(fogR, gHideRadiusChunks.load(std::memory_order_relaxed));
+        int drawnR = std::min(fogR, gHideRadiusChunks.load(std::memory_order_relaxed));
+        // High above the ground the game draws less of it, so hide less and less LOD.
+        const float up = std::max(0.0f, (gPlayerY.load(std::memory_order_relaxed) - 100.0f) / 16.0f);
+        drawnR = static_cast<int>(std::sqrt(std::max(0.0f, static_cast<float>(drawnR * drawnR) - up * up)));
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
@@ -1289,7 +1293,7 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
                 for (int oz = -1; oz <= 1 && surrounded; ++oz)
                     surrounded = fresh.count({k.x + ox, k.z + oz}) != 0;
             const bool inRange = dx * dx + dz * dz <= drawnR * drawnR;
-            const bool nearPlayer = std::abs(dx) <= 2 && std::abs(dz) <= 2;
+            const bool nearPlayer = up < 3.0f && std::abs(dx) <= 2 && std::abs(dz) <= 2;
             if (nearPlayer || (surrounded && inRange)) {
                 drawn.insert(k);
                 drawnGrid.mark(k.x, k.z);
@@ -1350,6 +1354,7 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
 
     updateCameraStateFromPlayer(player, const_cast<Vec3Raw&>(pos));
 
+    gPlayerY.store(pos.y, std::memory_order_relaxed);
     const int pcx = static_cast<int>(std::floor(pos.x / 16.0f));
     const int pcz = static_cast<int>(std::floor(pos.z / 16.0f));
 
@@ -1727,7 +1732,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.3 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.4 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

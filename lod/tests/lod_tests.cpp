@@ -1423,11 +1423,11 @@ void testV20VisualsAndHorizon() {
           dOut.version == 5 &&
           !dOut.dynamicQualityScaling &&
           dOut.maxUploadsPerFrame == 10 &&
-          dOut.maxQuadsPerFrame == 28000 &&
+          dOut.maxQuadsPerFrame == 40000 &&
           dOut.strictChunkSolidCheck &&
           dOut.fillBlankLoadedChunks &&
           dOut.workerThreads == 0,
-          "v2.7.0 defaults enable micro-texture, vibrance=1.12, v5, dqs=off, uploads=10, quads=28000, verify-solid + fill-blank, auto workers");
+          "v2.7.0 defaults enable micro-texture, vibrance=1.12, v5, dqs=off, uploads=10, quads=40000, verify-solid + fill-blank, auto workers");
 
     const std::string tmpCfg = "/tmp/bedrock_lod_v20_cfg.json";
     dOut.enableMicroTexture = false;
@@ -2367,7 +2367,7 @@ void testV230Fixes() {
     LodConfig d;
     check(d.version == 5 && !d.dynamicQualityScaling &&
           d.lodRenderDistanceBlocks == 512 &&
-          d.maxQuadsPerFrame == 28000 && d.maxUploadsPerFrame == 10 &&
+          d.maxQuadsPerFrame == 40000 && d.maxUploadsPerFrame == 10 &&
           d.strictChunkSolidCheck && d.fillBlankLoadedChunks &&
           d.chunkCaptureBudgetPerTick == 2,
           "LodConfig v5 defaults match v2.7.0 Recommended Preset");
@@ -2580,7 +2580,7 @@ void testV260FixesAndPreset() {
           cfg.lod1MaxDistance == 272 &&
           cfg.lod2MaxDistance == 384 &&
           cfg.lod3MaxDistance == 512 &&
-          cfg.maxQuadsPerFrame == 28000 &&
+          cfg.maxQuadsPerFrame == 40000 &&
           cfg.maxUploadsPerFrame == 10 &&
           std::fabs(cfg.colorVibrance - 1.12f) < 1e-4f &&
           std::fabs(cfg.lodDepthBias - 0.06f) < 1e-4f &&

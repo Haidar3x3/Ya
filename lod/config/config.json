@@ -25,7 +25,7 @@
   "biomeBlendRadius": 1,
   "workerThreads": 0,
   "maxUploadsPerFrame": 12,
-  "maxQuadsPerFrame": 24000,
+  "maxQuadsPerFrame": 40000,
   "maxCacheMemoryMB": 96,
   "dynamicQualityScaling": false,
   "targetFrameMs": 16.6,

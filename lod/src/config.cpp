@@ -106,7 +106,7 @@ void LodConfig::applyRecommendedPreset() noexcept {
     skirtInsetBlocks            = 0.08f;
     biomeBlendRadius            = 1;
     maxUploadsPerFrame          = 10;
-    maxQuadsPerFrame            = 28000;
+    maxQuadsPerFrame            = 40000;
     dynamicQualityScaling       = false;
     enableDiskCache             = true;
     enableDistantWorldGen       = true;
