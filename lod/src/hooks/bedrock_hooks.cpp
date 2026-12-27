@@ -1327,7 +1327,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.0.2 diagnostics (target: MC 1.26.71 / 26.71 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.2.2 diagnostics (target: MC 1.26.71 / 26.71 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
@@ -1619,23 +1619,6 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
                            },
                            &query) != 0;
             };
-            auto isCleanPrologue = [](uintptr_t addr) noexcept -> bool {
-                if (addr < 0x10000ULL) return false;
-                const auto* w = reinterpret_cast<const uint32_t*>(addr);
-                const uint32_t w0 = w[0];
-                const uint32_t w1 = w[1];
-                // SUB SP, SP, #imm
-                if ((w0 & 0xFF8003FFu) == 0xD10003FFu) return true;
-                // BTI / PACIASP / PACIBSP followed by SUB SP, SP, #imm or STP x29, x30
-                if (w0 == 0xD503245Fu || w0 == 0xD503233Fu || w0 == 0xD503237Fu) {
-                    if ((w1 & 0xFF8003FFu) == 0xD10003FFu) return true;
-                    if ((w1 & 0xFFC07FFFu) == 0xA9807BFDu) return true;
-                }
-                // STP x29, x30, [SP, #-imm]! or STP D..., [SP, #-imm]!
-                if ((w0 & 0xFFC07FFFu) == 0xA9807BFDu) return true;
-                return false;
-            };
-
             const uintptr_t cuBody = profile.clientInstanceUpdateSignature.empty()
                 ? 0
                 : pl::memory::resolveSignature(profile.clientInstanceUpdateSignature, "libminecraftpe.so");
@@ -1670,12 +1653,10 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
                 }
             }
 
-            // 2. Fallback: inline hook, only on something that looks like a function start.
+            // 2. Fallback: inline hook at the signature match.
             if (!mStatus.clientUpdateHooked && cuAddr) {
                 pl::memory::FuncPtr orig = nullptr;
-                if (!isCleanPrologue(cuAddr)) {
-                    appendDiagLog("[sig] ClientInstance::update prologue check failed at " + formatHex(cuAddr));
-                } else if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(cuAddr),
+                if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(cuAddr),
                                             reinterpret_cast<pl::memory::FuncPtr>(hook_clientUpdate),
                                             &orig) == 0) {
                     gClientUpdateTarget = reinterpret_cast<void*>(cuAddr);
