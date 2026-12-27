@@ -14,6 +14,8 @@
   "caveCullingHeight": 48,
   "enableWaterPass": true,
   "enableFogHandover": true,
+  "enableHeightFog": true,
+  "enableNoiseTexture": true,
   "enableDitherTransition": true,
   "enableMicroTexture": false,
   "colorVibrance": 1.0,
@@ -43,7 +45,7 @@
   "fillBlankLoadedChunks": true,
   "emptyChunkRetryTicks": 20,
   "chunkCaptureBudgetPerTick": 2,
-  "enableEglHook": true,
+  "enableEglHook": false,
   "enableDemoTerrainFeed": false,
   "hookProfilePath": "hook_profiles.json",
   "logLevel": "info"

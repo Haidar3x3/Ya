@@ -839,13 +839,25 @@ void LodRenderer::renderViaTessellator(
             outB = bb * (1.0f - fogT) + view.fogColor.z * fogT;
         };
 
+        const bool doNoise = config.enableNoiseTexture && !isWater;
+        const bool doHeightFog = config.enableFogHandover && config.enableHeightFog;
+        const float hazeStart = fogStart * 0.45f;
+        const float hazeInvSpan = 1.0f / std::max(1.0f, fogEnd - hazeStart);
+
         for (const auto& item : queue) {
             if (emittedPassQuads >= passQuadBudget) {
                 break;
             }
             const TessQuad& q = *item.quad;
             // Keep terrain 100% crisp & saturated until the outer horizon fog handover band.
-            const float fogT = std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f);
+            float fogT = std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f);
+            if (doHeightFog) {
+                // Low valleys gather haze, peaks stay crisp.
+                const float hNorm = std::clamp((q.center.y - 56.0f) / 72.0f, 0.0f, 1.0f);
+                const float heightFactor = 1.0f - hNorm * hNorm * (3.0f - 2.0f * hNorm);
+                const float dHaze = std::clamp((item.dist - hazeStart) * hazeInvSpan, 0.0f, 1.0f);
+                fogT = std::max(fogT, heightFactor * dHaze * 0.24f);
+            }
             // Keep alpha opaque (1.0f) for RenderDragon SelectionBoxMaterial (0x1090).
             const float ca = 1.0f;
             const float baseYBias = computeDepthBiasY(config.lodDepthBias, item.dist, isWater, config.waterLevelInset);
@@ -888,6 +900,19 @@ void LodRenderer::renderViaTessellator(
                 const float patch = texNoise(wxKey >> 3, wyKey >> 2, wzKey >> 3);
                 const float amp = isWater ? 0.022f : ((q.faceDir == 1) ? 0.036f : 0.032f);
                 texMul = std::clamp(1.0f + fine * amp + patch * 0.014f, 0.94f, 1.035f);
+            }
+
+            if (doNoise) {
+                const float drop = 1.0f - computeFogFactor(item.dist, 128.0f, 448.0f);
+                const uint32_t qhx = static_cast<uint32_t>(static_cast<int>(std::floor(q.center.x * 0.5f)));
+                const uint32_t qhy = static_cast<uint32_t>(static_cast<int>(std::floor(q.center.y * 0.5f)));
+                const uint32_t qhz = static_cast<uint32_t>(static_cast<int>(std::floor(q.center.z * 0.5f)));
+                uint32_t nh = (qhx * 374761393u) ^ (qhy * 668265263u) ^ (qhz * 2147483647u)
+                            ^ (static_cast<uint32_t>(q.faceDir) * 1597334677u);
+                nh = (nh ^ (nh >> 13)) * 1274126177u;
+                nh ^= (nh >> 16);
+                const float noise = (static_cast<float>(nh & 3u) / 3.0f - 0.5f) * 2.0f;
+                texMul *= 1.0f + noise * 0.065f * drop;
             }
 
             float cr = 0.0f, cg = 0.0f, cb = 0.0f;

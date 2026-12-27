@@ -102,6 +102,8 @@ bool LodConfig::loadFromFile(const std::string& path) {
     parseInt(json, "caveCullingHeight", caveCullingHeight, -64, 256);
     parseBool(json, "enableWaterPass", enableWaterPass);
     parseBool(json, "enableFogHandover", enableFogHandover);
+    parseBool(json, "enableHeightFog", enableHeightFog);
+    parseBool(json, "enableNoiseTexture", enableNoiseTexture);
     parseBool(json, "enableDitherTransition", enableDitherTransition);
     parseBool(json, "enableMicroTexture", enableMicroTexture);
     parseFloat(json, "colorVibrance", colorVibrance, 0.80f, 1.40f);
@@ -166,6 +168,8 @@ bool LodConfig::saveToFile(const std::string& path) const {
         << "  \"caveCullingHeight\": " << caveCullingHeight << ",\n"
         << "  \"enableWaterPass\": " << (enableWaterPass ? "true" : "false") << ",\n"
         << "  \"enableFogHandover\": " << (enableFogHandover ? "true" : "false") << ",\n"
+        << "  \"enableHeightFog\": " << (enableHeightFog ? "true" : "false") << ",\n"
+        << "  \"enableNoiseTexture\": " << (enableNoiseTexture ? "true" : "false") << ",\n"
         << "  \"enableDitherTransition\": " << (enableDitherTransition ? "true" : "false") << ",\n"
         << "  \"enableMicroTexture\": " << (enableMicroTexture ? "true" : "false") << ",\n"
         << "  \"colorVibrance\": " << colorVibrance << ",\n"
@@ -222,6 +226,8 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"caveCullingHeight\": 48,\n"
        << "  \"enableWaterPass\": true,\n"
        << "  \"enableFogHandover\": true,\n"
+       << "  \"enableHeightFog\": true,\n"
+       << "  \"enableNoiseTexture\": true,\n"
        << "  \"enableDitherTransition\": true,\n"
        << "  \"enableMicroTexture\": true,\n"
        << "  \"colorVibrance\": " << cfg.colorVibrance << ",\n"
@@ -251,7 +257,7 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"fillBlankLoadedChunks\": " << (cfg.fillBlankLoadedChunks ? "true" : "false") << ",\n"
        << "  \"emptyChunkRetryTicks\": " << cfg.emptyChunkRetryTicks << ",\n"
        << "  \"chunkCaptureBudgetPerTick\": " << cfg.chunkCaptureBudgetPerTick << ",\n"
-       << "  \"enableEglHook\": true,\n"
+       << "  \"enableEglHook\": false,\n"
        << "  \"enableDemoTerrainFeed\": false,\n"
        << "  \"hookProfilePath\": \"hook_profiles.json\",\n"
        << "  \"logLevel\": \"info\"\n"
@@ -281,6 +287,8 @@ std::string LodConfig::defaultSchemaJson() {
     "caveCullingHeight": { "type": "integer", "title": "Cave Cull Height (Y)", "minimum": -64, "maximum": 256 },
     "enableWaterPass": { "type": "boolean", "title": "Water Surface Pass" },
     "enableFogHandover": { "type": "boolean", "title": "Atmospheric Fog Hand-over" },
+    "enableHeightFog": { "type": "boolean", "title": "Elevation Height Fog" },
+    "enableNoiseTexture": { "type": "boolean", "title": "LOD Noise Micro-Texture" },
     "enableDitherTransition": { "type": "boolean", "title": "Ordered Dither Fade" },
     "enableMicroTexture": { "type": "boolean", "title": "Voxel Micro-Texture Detail", "description": "Adds crisp procedural voxel grain to greedy quads so terrain looks textured instead of flat." },
     "colorVibrance": { "type": "number", "title": "Color Vibrance", "minimum": 0.80, "maximum": 1.40 },

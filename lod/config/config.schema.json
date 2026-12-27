@@ -19,6 +19,8 @@
     "caveCullingHeight": { "type": "integer", "title": "Cave Cull Height (Y)", "minimum": -64, "maximum": 256 },
     "enableWaterPass": { "type": "boolean", "title": "Translucent Water Pass" },
     "enableFogHandover": { "type": "boolean", "title": "Atmospheric Fog Hand-over" },
+    "enableHeightFog": { "type": "boolean", "title": "Elevation Height Fog" },
+    "enableNoiseTexture": { "type": "boolean", "title": "LOD Noise Micro-Texture" },
     "enableDitherTransition": { "type": "boolean", "title": "Ordered Dither Fade" },
     "enableMicroTexture": { "type": "boolean", "title": "Voxel Micro-Texture Detail" },
     "colorVibrance": { "type": "number", "title": "Color Vibrance", "minimum": 0.80, "maximum": 1.40 },

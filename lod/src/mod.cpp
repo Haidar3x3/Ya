@@ -175,6 +175,8 @@ bool BedrockLodMod::load() {
         mConfig.workerThreads    = platform::recommendedWorkerThreads();
         mConfig.saveToFile(cfgPath);
     }
+    // eglSwapBuffers is unsafe next to RenderDragon/Vulkan; override older config files too.
+    mConfig.enableEglHook = false;
 
     const std::string profilePath = mConfigDir + "/" + mConfig.hookProfilePath;
     bool rewriteProfile = !std::filesystem::exists(profilePath);

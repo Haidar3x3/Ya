@@ -26,6 +26,8 @@ struct LodConfig {
     int         caveCullingHeight{48};             // World Y threshold for deep underground culling
     bool        enableWaterPass{true};             // Separate water pass
     bool        enableFogHandover{true};           // Smooth fog blend matching Bedrock sky fog
+    bool        enableHeightFog{true};               // Elevation haze: misty valleys, crisp peaks
+    bool        enableNoiseTexture{true};            // Distance-faded block-grid noise
     bool        enableDitherTransition{true};      // 4x4 Bayer ordered dither at vanilla hand-off
     bool        enableMicroTexture{true};          // Procedural voxel pixel-grain sub-texturing on greedy quads
     float       colorVibrance{1.14f};              // Chroma boost (0.80..1.40) so vertex-color LOD matches Bedrock vibrancy
@@ -63,7 +65,7 @@ struct LodConfig {
     bool        fillBlankLoadedChunks{false};      // Optional depth-offset LOD0 behind loaded chunks (off by default to prevent spawn overdraw)
     int         emptyChunkRetryTicks{40};          // Retry unpopulated/empty chunks after N ticks (not 1200)
     int         chunkCaptureBudgetPerTick{2};      // Max loaded chunks scanned per client tick (smooth frame times)
-    bool        enableEglHook{true};               // Fallback/lifecycle eglSwapBuffers hook
+    bool        enableEglHook{false};               // Fallback/lifecycle eglSwapBuffers hook
     bool        enableDemoTerrainFeed{false};      // Legacy smoke-test ring (superseded by enableDistantWorldGen)
     std::string hookProfilePath{"hook_profiles.json"};
     std::string logLevel{"info"};

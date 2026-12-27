@@ -17,6 +17,9 @@
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
@@ -409,6 +412,7 @@ void*            gSetupFogTarget     = nullptr;
 
 ClientUpdateFn   gOrigClientUpdate   = nullptr;
 void*            gClientUpdateTarget = nullptr;
+ClientUpdateFn*  gClientUpdateVtableSlot = nullptr;
 
 GetLocalPlayerFn gGetLocalPlayer     = nullptr;
 GetRegionFn      gGetRegion          = nullptr;
@@ -1265,6 +1269,8 @@ HookProfile BedrockHooks::defaultProfile() {
     p.tessellatorVertexOffset = -32;
     p.renderMeshImmediately2Signature =
         "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? D1 57 D0 3B D5 F6 03 00 AA E0 03 01 AA ? ? ? F9 F4 03 03 AA F5 03 02 AA";
+    p.clientInstanceVtableSignature =
+        "? ? ? ? ? ? ? 91 FC 03 13 AA ? ? ? 91 ? ? ? 91 68 02 00 F9 69 AA 01 A9 ? ? ? 91 ? ? ? 91 69 2A 06 A9";
     p.clientInstanceUpdateSignature =
         "59 D0 3B D5 ? ? ? 52 F5 03 02 2A 28 17 40 F9 F4 03 01 2A F3 03 00 AA";
     p.clientInstanceUpdateOffset = -36;
@@ -1384,6 +1390,20 @@ void BedrockHooks::uninstall() {
     unhookOne(gRenderLevelTarget,  hook_renderLevel);
     unhookOne(gSetupFogTarget,     hook_setupFogPlayer);
     unhookOne(gClientUpdateTarget, hook_clientUpdate);
+#if defined(__ANDROID__) && defined(BEDROCK_LOD_USE_PRELOADER)
+    if (gClientUpdateVtableSlot && gOrigClientUpdate) {
+        const long pageSize = ::sysconf(_SC_PAGESIZE);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(gClientUpdateVtableSlot);
+        if (pageSize > 0) {
+            void* page = reinterpret_cast<void*>(addr - addr % static_cast<uintptr_t>(pageSize));
+            if (::mprotect(page, static_cast<size_t>(pageSize), PROT_READ | PROT_WRITE) == 0) {
+                __atomic_store_n(gClientUpdateVtableSlot, gOrigClientUpdate, __ATOMIC_RELEASE);
+                ::mprotect(page, static_cast<size_t>(pageSize), PROT_READ);
+            }
+        }
+        gClientUpdateVtableSlot = nullptr;
+    }
+#endif
     unhookOne(gEglSwapTarget,      hook_eglSwapBuffers);
 
     gOrigRenderLevel    = nullptr;
@@ -1436,6 +1456,7 @@ bool BedrockHooks::loadMatchingProfile(const std::string& path, HookProfile& out
     overrideStr("tessellator_color_signature",       outProfile.tessellatorColorSignature);
     overrideStr("tessellator_vertex_signature",      outProfile.tessellatorVertexSignature);
     overrideStr("render_mesh_immediately2_signature",outProfile.renderMeshImmediately2Signature);
+    overrideStr("client_instance_vtable_signature",  outProfile.clientInstanceVtableSignature);
     overrideStr("client_instance_update_signature",  outProfile.clientInstanceUpdateSignature);
     overrideStr("client_get_local_player_signature", outProfile.clientInstanceGetLocalPlayerSignature);
     overrideStr("client_get_region_signature",       outProfile.clientInstanceGetRegionSignature);
@@ -1445,6 +1466,7 @@ bool BedrockHooks::loadMatchingProfile(const std::string& path, HookProfile& out
     overrideStr("client_instance_typeinfo",                outProfile.clientInstanceTypeInfo);
     outProfile.tessellatorVertexOffset    = extractJsonIntField(json, "tessellator_vertex_offset", outProfile.tessellatorVertexOffset);
     outProfile.clientInstanceUpdateOffset = extractJsonIntField(json, "client_instance_update_offset", outProfile.clientInstanceUpdateOffset);
+    outProfile.clientInstanceUpdateSlot = extractJsonIntField(json, "client_instance_update_slot", outProfile.clientInstanceUpdateSlot);
     outProfile.notes = extractJsonStringField(json, "notes");
     return true;
 }
@@ -1547,19 +1569,120 @@ bool BedrockHooks::installBedrockProfileHooks(const LodConfig& config, const Hoo
         mStatus.chunkCaptureReady = (gGetLocalPlayer && gGetBlock);
 
         if (mStatus.chunkCaptureReady) {
-            const uintptr_t cuAddr = resolveSig("ClientInstance::update",
-                                                profile.clientInstanceUpdateSignature,
-                                                profile.clientInstanceUpdateOffset);
-            if (cuAddr) {
+            auto formatHex = [](uintptr_t v) {
+                std::ostringstream h;
+                h << "0x" << std::hex << v;
+                return h.str();
+            };
+            auto resolveArm64AdrpAdd = [](uintptr_t addr) noexcept -> uintptr_t {
+                if (!addr) return 0;
+                uint32_t insns[2]{0, 0};
+                std::memcpy(insns, reinterpret_cast<const void*>(addr), sizeof(insns));
+                const uint32_t page = insns[0];
+                const uint32_t add  = insns[1];
+                const uint32_t reg  = page & 31u;
+                if ((page & 0x9F000000u) != 0x90000000u ||
+                    (add & 0xFFC00000u) != 0x91000000u ||
+                    ((add >> 5) & 31u) != reg ||
+                    (add & 31u) != reg) {
+                    return 0;
+                }
+                const int64_t imm = static_cast<int64_t>(((page >> 29) & 3u) | ((page >> 3) & 0x1FFFFCu));
+                const int64_t off = (imm >= 0x100000 ? imm - 0x200000 : imm) * 4096;
+                return static_cast<uintptr_t>(
+                    static_cast<intptr_t>(addr & ~uintptr_t{4095}) + off + ((add >> 10) & 4095u));
+            };
+            auto isRelroSlot = [](uintptr_t moduleAddr, uintptr_t slotAddr) noexcept -> bool {
+                Dl_info info{};
+                if (::dladdr(reinterpret_cast<const void*>(moduleAddr), &info) == 0 || !info.dli_fbase) {
+                    return false;
+                }
+                struct RelroQuery {
+                    uintptr_t base;
+                    uintptr_t slot;
+                } query{reinterpret_cast<uintptr_t>(info.dli_fbase), slotAddr};
+                return ::dl_iterate_phdr(
+                           [](dl_phdr_info* phdr, size_t, void* data) -> int {
+                               const auto* q = static_cast<const RelroQuery*>(data);
+                               if (phdr->dlpi_addr != q->base) return 0;
+                               for (size_t i = 0; i < phdr->dlpi_phnum; ++i) {
+                                   const auto& h = phdr->dlpi_phdr[i];
+                                   const uintptr_t start = q->base + h.p_vaddr;
+                                   if (h.p_type == PT_GNU_RELRO &&
+                                       h.p_memsz >= sizeof(ClientUpdateFn) &&
+                                       q->slot >= start &&
+                                       (q->slot - start) <= (h.p_memsz - sizeof(ClientUpdateFn))) {
+                                       return 1;
+                                   }
+                               }
+                               return 0;
+                           },
+                           &query) != 0;
+            };
+            auto isCleanPrologue = [](uintptr_t addr) noexcept -> bool {
+                if (addr < 0x10000ULL) return false;
+                const auto* w = reinterpret_cast<const uint32_t*>(addr);
+                const uint32_t w0 = w[0];
+                const uint32_t w1 = w[1];
+                // SUB SP, SP, #imm
+                if ((w0 & 0xFF8003FFu) == 0xD10003FFu) return true;
+                // BTI / PACIASP / PACIBSP followed by SUB SP, SP, #imm or STP x29, x30
+                if (w0 == 0xD503245Fu || w0 == 0xD503233Fu || w0 == 0xD503237Fu) {
+                    if ((w1 & 0xFF8003FFu) == 0xD10003FFu) return true;
+                    if ((w1 & 0xFFC07FFFu) == 0xA9807BFDu) return true;
+                }
+                // STP x29, x30, [SP, #-imm]! or STP D..., [SP, #-imm]!
+                if ((w0 & 0xFFC07FFFu) == 0xA9807BFDu) return true;
+                return false;
+            };
+
+            const uintptr_t cuBody = profile.clientInstanceUpdateSignature.empty()
+                ? 0
+                : pl::memory::resolveSignature(profile.clientInstanceUpdateSignature, "libminecraftpe.so");
+            const uintptr_t cuAddr = cuBody
+                ? static_cast<uintptr_t>(static_cast<intptr_t>(cuBody) + profile.clientInstanceUpdateOffset)
+                : 0;
+            const uintptr_t vtableAddr = resolveArm64AdrpAdd(profile.clientInstanceVtableSignature.empty()
+                ? 0
+                : pl::memory::resolveSignature(profile.clientInstanceVtableSignature, "libminecraftpe.so"));
+
+            // 1. Preferred: swap one read-only vtable pointer, only if it points at the expected function.
+            if (vtableAddr && cuAddr && profile.clientInstanceUpdateSlot >= 0) {
+                const uintptr_t slotAddr =
+                    vtableAddr + static_cast<size_t>(profile.clientInstanceUpdateSlot) * sizeof(ClientUpdateFn);
+                if ((slotAddr % alignof(ClientUpdateFn)) == 0 && isRelroSlot(cuBody, slotAddr)) {
+                    auto* slot = reinterpret_cast<ClientUpdateFn*>(slotAddr);
+                    const ClientUpdateFn cur = *slot;
+                    const uintptr_t target = reinterpret_cast<uintptr_t>(cur);
+                    const long pageSize = ::sysconf(_SC_PAGESIZE);
+                    if (pageSize > 0 && (target == cuAddr || (target <= cuBody && cuBody - target <= 128))) {
+                        void* page = reinterpret_cast<void*>(slotAddr - slotAddr % static_cast<uintptr_t>(pageSize));
+                        if (::mprotect(page, static_cast<size_t>(pageSize), PROT_READ | PROT_WRITE) == 0) {
+                            gOrigClientUpdate = cur;  // set before the swap: the game thread may call at once
+                            __atomic_store_n(slot, &hook_clientUpdate, __ATOMIC_RELEASE);
+                            ::mprotect(page, static_cast<size_t>(pageSize), PROT_READ);
+                            gClientUpdateVtableSlot = slot;
+                            mStatus.clientUpdateHooked = true;
+                            mStatus.chunkCaptureHooked = true;
+                            appendDiagLog("[hook] ClientInstance::update: VTABLE_HOOKED at " + formatHex(slotAddr));
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: inline hook, only on something that looks like a function start.
+            if (!mStatus.clientUpdateHooked && cuAddr) {
                 pl::memory::FuncPtr orig = nullptr;
-                if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(cuAddr),
-                                     reinterpret_cast<pl::memory::FuncPtr>(hook_clientUpdate),
-                                     &orig) == 0) {
+                if (!isCleanPrologue(cuAddr)) {
+                    appendDiagLog("[sig] ClientInstance::update prologue check failed at " + formatHex(cuAddr));
+                } else if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(cuAddr),
+                                            reinterpret_cast<pl::memory::FuncPtr>(hook_clientUpdate),
+                                            &orig) == 0) {
                     gClientUpdateTarget = reinterpret_cast<void*>(cuAddr);
                     gOrigClientUpdate   = reinterpret_cast<ClientUpdateFn>(orig);
                     mStatus.clientUpdateHooked = true;
                     mStatus.chunkCaptureHooked = true;
-                    appendDiagLog("[hook] ClientInstance::update: HOOKED (live 1x1 capture + vanilla chunk mask active)");
+                    appendDiagLog("[hook] ClientInstance::update: INLINE_HOOKED");
                 }
             }
         }
@@ -1590,6 +1713,8 @@ std::string BedrockHooks::defaultHookProfilesJson() {
        << "  \"tessellator_vertex_signature\": \"" << p.tessellatorVertexSignature << "\",\n"
        << "  \"tessellator_vertex_offset\": " << p.tessellatorVertexOffset << ",\n"
        << "  \"render_mesh_immediately2_signature\": \"" << p.renderMeshImmediately2Signature << "\",\n"
+       << "  \"client_instance_vtable_signature\": \"" << p.clientInstanceVtableSignature << "\",\n"
+       << "  \"client_instance_update_slot\": " << p.clientInstanceUpdateSlot << ",\n"
        << "  \"client_instance_update_signature\": \"" << p.clientInstanceUpdateSignature << "\",\n"
        << "  \"client_instance_update_offset\": " << p.clientInstanceUpdateOffset << ",\n"
        << "  \"client_get_local_player_signature\": \"" << p.clientInstanceGetLocalPlayerSignature << "\",\n"

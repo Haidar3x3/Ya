@@ -25,6 +25,7 @@ struct HookProfile {
     std::string clientInstanceUpdateSignature;
     int         clientInstanceUpdateOffset{-36};
     std::string clientInstanceVtableSignature;
+    int         clientInstanceUpdateSlot{11};
     std::string clientInstanceGetLocalPlayerSignature;
     std::string clientInstanceGetRegionSignature;
     std::string blockSourceGetBlockSignature;
