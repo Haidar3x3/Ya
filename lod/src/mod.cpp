@@ -79,7 +79,7 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
     };
 
     b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks.",
-                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodRenderDistanceBlocks), "128", "1536", "16"));
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodRenderDistanceBlocks), "128", "3072", "16"));
     b.node(makeNode("enableDistantWorldGen", "general", "Generate Distant Terrain", "Synthesize unvisited Overworld terrain with cubiomes 1.21.",
                     ConfigControlTypeV2::Toggle, cfg.enableDistantWorldGen ? "true" : "false"));
     b.node(makeNode("enableBorderStitching", "general", "Stitch Real Chunk Borders", "Smoothly anchor generated height near real captured chunks.",
@@ -300,7 +300,7 @@ bool BedrockLodMod::unload() {
 
 void BedrockLodMod::applyConfigChange(bool rescaleRings) {
     // Keep ring thresholds monotonic whenever Max LOD Distance is dragged in-game.
-    const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 1536);
+    const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 3072);
     mConfig.lodRenderDistanceBlocks = maxD;
     if (rescaleRings) {
         mConfig.lod0MaxDistance = std::clamp(maxD * 34 / 100, 160, 384);
@@ -350,7 +350,7 @@ void BedrockLodMod::registerModMenu() {
     auto onConfigFn = [this](std::string_view, std::string_view key, std::string_view value) {
         bool rescaleRings = false;
         if (key == "lodRenderDistanceBlocks") {
-            mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 1536);
+            mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 3072);
             rescaleRings = true;
         } else if (key == "maxQuadsPerFrame") {
             mConfig.maxQuadsPerFrame = std::clamp(std::atoi(std::string(value).c_str()), 4000, 80000);
@@ -454,7 +454,7 @@ void BedrockLodMod::registerModMenu() {
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
-                std::to_string(mConfig.lodRenderDistanceBlocks), "128", "1536")
+                std::to_string(mConfig.lodRenderDistanceBlocks), "128", "3072")
         .config("maxQuadsPerFrame", "Max Quads / Frame", ConfigType::SliderInt,
                 std::to_string(mConfig.maxQuadsPerFrame), "4000", "80000")
         .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
@@ -521,7 +521,7 @@ void BedrockLodMod::registerModMenu() {
                .defaultEnabled(mConfig.enabled)
                .hideInHudEditor(true)
                .config("lodRenderDistanceBlocks", "Max LOD Distance", ConfigType::SliderInt,
-                       std::to_string(mConfig.lodRenderDistanceBlocks), "128", "1536")
+                       std::to_string(mConfig.lodRenderDistanceBlocks), "128", "3072")
                .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
                        mConfig.enableDistantWorldGen ? "true" : "false")
                .config("strictChunkSolidCheck", "Verify Solid Chunks", ConfigType::Toggle,
