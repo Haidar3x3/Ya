@@ -1649,7 +1649,11 @@ float BedrockHooks::loadedVanillaRadiusBlocks() noexcept {
 }
 
 void BedrockHooks::setFieldOfView(int degrees) noexcept {
+#if defined(__ANDROID__)
     if (degrees >= 30 && degrees <= 110) gFieldOfViewDeg.store(degrees, std::memory_order_relaxed);
+#else
+    (void)degrees;
+#endif
 }
 
 void BedrockHooks::setGameViewChunks(int chunks) noexcept {
