@@ -1,0 +1,25 @@
+#pragma once
+// Experimental: draws the LOD quads with OpenGL and block textures, right after the game's
+// first terrain draw of a frame, so the game's own depth buffer applies. Android only.
+// The way the game's draws are recognised follows IsoScreenshots (MIT), third_party/isoscreenshots.
+#include "bedrock_lod/lod_renderer.hpp"
+
+#include <string>
+
+namespace bedrock_lod::textured {
+
+/// Puts the draw hooks in or takes them out. Returns false when the game cannot be followed.
+bool setEnabled(bool on);
+
+/// Call once per world frame. True when textured drawing works right now; the caller then
+/// renders with captureFns() and calls publish().
+bool beginFrame(const std::string& worldDir, const std::string& packs, double cameraX, double cameraY, double cameraZ);
+
+/// Stand-ins for the game's tessellator that only collect the quads.
+const TessellatorFns& captureFns();
+void publish();
+
+/// Lines to be written to the diagnostics log (empty when there is nothing new).
+std::string takeLog();
+
+} // namespace bedrock_lod::textured

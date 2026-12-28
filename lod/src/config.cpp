@@ -179,6 +179,7 @@ bool LodConfig::loadFromFile(const std::string& path) {
     parseBool(json, "enableChunkCapture", enableChunkCapture);
     parseBool(json, "strictChunkSolidCheck", strictChunkSolidCheck);
     parseBool(json, "fillBlankLoadedChunks", fillBlankLoadedChunks);
+    parseBool(json, "realTextures", realTextures);
     parseInt(json, "emptyChunkRetryTicks", emptyChunkRetryTicks, 10, 400);
     parseInt(json, "chunkCaptureBudgetPerTick", chunkCaptureBudgetPerTick, 1, 16);
     parseBool(json, "enableEglHook", enableEglHook);
@@ -241,6 +242,7 @@ bool LodConfig::saveToFile(const std::string& path) const {
         << "  \"enableFogOverride\": " << (enableFogOverride ? "true" : "false") << ",\n"
         << "  \"enableChunkCapture\": " << (enableChunkCapture ? "true" : "false") << ",\n"
         << "  \"strictChunkSolidCheck\": " << (strictChunkSolidCheck ? "true" : "false") << ",\n"
+        << "  \"realTextures\": " << (realTextures ? "true" : "false") << ",\n"
         << "  \"fillBlankLoadedChunks\": " << (fillBlankLoadedChunks ? "true" : "false") << ",\n"
         << "  \"emptyChunkRetryTicks\": " << emptyChunkRetryTicks << ",\n"
         << "  \"chunkCaptureBudgetPerTick\": " << chunkCaptureBudgetPerTick << ",\n"
@@ -297,6 +299,7 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"enableFogOverride\": true,\n"
        << "  \"enableChunkCapture\": true,\n"
        << "  \"strictChunkSolidCheck\": " << (cfg.strictChunkSolidCheck ? "true" : "false") << ",\n"
+       << "  \"realTextures\": " << (cfg.realTextures ? "true" : "false") << ",\n"
        << "  \"fillBlankLoadedChunks\": " << (cfg.fillBlankLoadedChunks ? "true" : "false") << ",\n"
        << "  \"emptyChunkRetryTicks\": " << cfg.emptyChunkRetryTicks << ",\n"
        << "  \"chunkCaptureBudgetPerTick\": " << cfg.chunkCaptureBudgetPerTick << ",\n"

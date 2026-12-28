@@ -62,6 +62,7 @@ struct LodConfig {
     bool        enableFogOverride{true};           // Push vanilla fog end outward so distant LODs are visible
     bool        enableChunkCapture{true};          // Sample real BlockSource terrain into .blod cache
     bool        strictChunkSolidCheck{true};       // Verify chunks contain real solid terrain before hiding LOD (prevents blank-chunk holes)
+    bool        realTextures{false};               // experimental: draw LOD with block textures (OpenGL)
     bool        fillBlankLoadedChunks{true};       // Keep depth-biased LOD0 under unverified/blank chunks while ALWAYS hiding verified-solid real chunks
     int         emptyChunkRetryTicks{40};          // Retry unpopulated/empty chunks after N ticks (not 1200)
     int         chunkCaptureBudgetPerTick{2};      // Max loaded chunks scanned per client tick (smooth frame times)

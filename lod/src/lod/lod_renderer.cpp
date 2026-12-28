@@ -1119,6 +1119,7 @@ void LodRenderer::renderViaTessellator(
                                     fogT, texMul, cr, cg, cb);
 
                 ensureOpen();
+                if (fns.quadInfo) fns.quadInfo(tessellator, q.r, q.g, q.b, static_cast<int>(q.faceDir), isWater);
                 fns.color(tessellator, cr, cg, cb, ca);
             if (item.hasOverrideBounds) {
                 if (q.faceDir == 1) {
@@ -1160,6 +1161,7 @@ void LodRenderer::renderViaTessellator(
                 constexpr float kDrop = 12.0f;
                 auto wall = [&](float ax, float az, float cx2, float cz2) {
                     ensureOpen();
+                    if (fns.quadInfo) fns.quadInfo(tessellator, q.r, q.g, q.b, 2, false);
                     fns.color(tessellator, cr * 0.8f, cg * 0.8f, cb * 0.8f, ca);
                     // Both windings, so it is visible whichever way the material culls.
                     emitVert(ax, topLy, az);   emitVert(ax, topLy - kDrop, az);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.7.12 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.8.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -37,6 +37,7 @@ set(LOD_CORE_SOURCES
     src/lod/lod_renderer.cpp
     src/lod/save_reader.cpp
     src/lod/pack_colors.cpp
+    src/lod/tex_layers.cpp
     src/hooks/bedrock_hooks.cpp
     src/mod.cpp
 )
@@ -69,6 +70,7 @@ if(ANDROID)
 
     add_library(${MOD_LIBRARY_NAME} SHARED
         src/main.cpp
+        src/gfx/textured_draw.cpp
         ${LOD_CORE_SOURCES}
     )
 

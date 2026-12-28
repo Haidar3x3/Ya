@@ -1,0 +1,213 @@
+#include "bedrock_lod/tex_layers.hpp"
+#include "bedrock_lod/pack_colors.hpp"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
+
+namespace bedrock_lod::tex {
+namespace {
+
+namespace fs = std::filesystem;
+
+uint32_t le16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+uint32_t le32(const uint8_t* p) { return le16(p) | (le16(p + 2) << 16); }
+
+std::vector<std::string> findApks(const std::string& launcherFiles) {
+    std::set<std::string> out;
+    std::ifstream maps("/proc/self/maps");
+    for (std::string line; std::getline(maps, line);) {
+        const size_t at = line.find('/');
+        if (at != std::string::npos && line.find(".apk", at) != std::string::npos) {
+            std::string path = line.substr(at);
+            const size_t bang = path.find('!');
+            if (bang != std::string::npos) path.resize(bang);
+            if (path.rfind("/system", 0) != 0 && path.rfind("/apex", 0) != 0) out.insert(path);
+        }
+    }
+    if (!launcherFiles.empty()) {
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(launcherFiles, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (it.depth() >= 4) it.disable_recursion_pending();
+            if (it->path().filename().string().find(".apk") != std::string::npos && it->is_regular_file(ec)) {
+                out.insert(it->path().string());
+            }
+        }
+    }
+    return {out.begin(), out.end()};
+}
+
+bool readImageFile(const fs::path& file, pack::Image& img) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return pack::decodeImage(bytes.data(), bytes.size(), img);
+}
+
+// Shrinks / grows the first frame to kSize and turns it into detail around 0.5.
+void putLayer(const pack::Image& img, uint8_t* dst) {
+    const int side = std::min(img.w, img.h);
+    double sum = 0, n = 0;
+    auto lum = [](const uint8_t* p) { return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]; };
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            const uint8_t* p = img.rgba.data() + (static_cast<size_t>(y) * img.w + x) * 4;
+            if (p[3] < 128) continue;
+            sum += lum(p);
+            n += 1;
+        }
+    }
+    const double avg = n > 0 ? std::max(sum / n, 1.0) : 128.0;
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const uint8_t* p = img.rgba.data() +
+                (static_cast<size_t>(y * side / kSize) * img.w + x * side / kSize) * 4;
+            const double d = p[3] < 128 ? 0.6 : lum(p) / avg;  // holes in leaves read as shadow
+            const uint8_t v = static_cast<uint8_t>(std::clamp(d * 127.5, 0.0, 255.0));
+            uint8_t* o = dst + (y * kSize + x) * 4;
+            o[0] = o[1] = o[2] = v;
+            o[3] = 255;
+        }
+    }
+}
+
+void noiseLayer(int layer, uint8_t* dst) {
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            uint32_t h = static_cast<uint32_t>((x / 2) * 374761393 + (y / 2) * 668265263 + layer * 2246822519u);
+            h = (h ^ (h >> 13)) * 1274126177u;
+            const int v = 128 - 14 + static_cast<int>((h >> 16) % 29u);
+            uint8_t* o = dst + (y * kSize + x) * 4;
+            o[0] = o[1] = o[2] = static_cast<uint8_t>(v);
+            o[3] = 255;
+        }
+    }
+}
+
+} // namespace
+
+Layer layerFor(int r, int g, int b, int face, bool water) noexcept {
+    if (water) return Flat;
+    if (g > r * 11 / 10 && g > b * 12 / 10) return face == 1 ? Grass : Leaves;
+    if (r > 210 && g > 215 && b > 215) return Snow;
+    if (r > 175 && g > 160 && b < r - 30) return Sand;
+    const int spread = std::max({r, g, b}) - std::min({r, g, b});
+    if (spread < 22) return Stone;
+    if (r > g && g > b) return (face >= 2 && r < 95) ? Log : Dirt;
+    if (r > g * 13 / 10) return Leaves;  // red and orange canopies
+    return Stone;
+}
+
+bool readZipEntry(const std::string& zip, const std::string& name, std::vector<uint8_t>& out) {
+    std::ifstream in(zip, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const int64_t total = in.tellg();
+    const int64_t tail = std::min<int64_t>(total, 65557);
+    if (tail < 22) return false;
+    std::vector<uint8_t> end(static_cast<size_t>(tail));
+    in.seekg(total - tail);
+    in.read(reinterpret_cast<char*>(end.data()), tail);
+    int64_t at = tail - 22;
+    while (at >= 0 && le32(end.data() + at) != 0x06054b50u) --at;
+    if (at < 0) return false;
+    const uint32_t dirSize = le32(end.data() + at + 12), dirAt = le32(end.data() + at + 16);
+    if (dirSize > (64u << 20) || static_cast<int64_t>(dirAt) + dirSize > total) return false;
+    // The directory of the last APK is kept, since several names are looked up in a row.
+    static std::string cachedZip;
+    static std::vector<uint8_t> dir;
+    if (cachedZip != zip) {
+        dir.assign(dirSize, 0);
+        in.seekg(dirAt);
+        in.read(reinterpret_cast<char*>(dir.data()), dirSize);
+        cachedZip = zip;
+    }
+    for (size_t p = 0; p + 46 <= dir.size() && le32(&dir[p]) == 0x02014b50u;) {
+        const uint32_t method = le16(&dir[p + 10]), packed = le32(&dir[p + 20]), size = le32(&dir[p + 24]);
+        const uint32_t nameLen = le16(&dir[p + 28]), extra = le16(&dir[p + 30]), comment = le16(&dir[p + 32]);
+        const uint32_t local = le32(&dir[p + 42]);
+        if (p + 46 + nameLen > dir.size()) return false;
+        if (nameLen == name.size() && std::memcmp(&dir[p + 46], name.data(), nameLen) == 0) {
+            if (size > (16u << 20) || packed > (16u << 20)) return false;
+            uint8_t head[30];
+            in.seekg(local);
+            in.read(reinterpret_cast<char*>(head), 30);
+            if (!in || le32(head) != 0x04034b50u) return false;
+            in.seekg(local + 30 + le16(head + 26) + le16(head + 28));
+            std::vector<uint8_t> raw(packed);
+            in.read(reinterpret_cast<char*>(raw.data()), packed);
+            if (!in) return false;
+            if (method == 0) {
+                out = std::move(raw);
+                return true;
+            }
+            if (method != 8) return false;
+            out.assign(size, 0);
+            z_stream z{};
+            if (inflateInit2(&z, -MAX_WBITS) != Z_OK) return false;
+            z.next_in = raw.data();
+            z.avail_in = packed;
+            z.next_out = out.data();
+            z.avail_out = size;
+            const int rc = inflate(&z, Z_FINISH);
+            inflateEnd(&z);
+            return rc == Z_STREAM_END;
+        }
+        p += 46 + nameLen + extra + comment;
+    }
+    return false;
+}
+
+std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string& launcherFiles,
+                                 std::string& report) {
+    constexpr size_t kBytes = static_cast<size_t>(kSize) * kSize * 4;
+    std::vector<uint8_t> out(kBytes * kLayers, 128);
+    for (size_t i = 0; i < kBytes; i += 4) out[i + 3] = 255;
+
+    static const char* const kNames[kLayers] = {"", "grass_top", "dirt", "stone", "sand", "snow", "leaves_oak", "log_oak"};
+    const auto packs = pack::activePackDirs(worldDir);
+    const auto apks = findApks(launcherFiles);
+    int fromPack = 0, fromGame = 0, made = 0;
+    for (int layer = 1; layer < kLayers; ++layer) {
+        const std::string name = kNames[layer];
+        uint8_t* dst = out.data() + kBytes * static_cast<size_t>(layer);
+        pack::Image img;
+        bool found = false;
+        for (const auto& dir : packs) {
+            for (const char* ext : {".png", ".tga"}) {
+                if (!found && readImageFile(fs::path(dir) / "textures" / "blocks" / (name + ext), img)) {
+                    found = true;
+                    ++fromPack;
+                }
+            }
+            if (found) break;
+        }
+        for (const auto& apk : apks) {
+            if (found) break;
+            for (const char* ext : {".png", ".tga"}) {
+                std::vector<uint8_t> bytes;
+                if (readZipEntry(apk, "assets/resource_packs/vanilla/textures/blocks/" + name + ext, bytes) &&
+                    pack::decodeImage(bytes.data(), bytes.size(), img)) {
+                    found = true;
+                    ++fromGame;
+                    break;
+                }
+            }
+        }
+        if (found) putLayer(img, dst);
+        else {
+            noiseLayer(layer, dst);
+            ++made;
+        }
+    }
+    report = "textures: " + std::to_string(fromPack) + " from packs, " + std::to_string(fromGame) +
+             " from the game, " + std::to_string(made) + " plain noise (APKs looked at: " +
+             std::to_string(apks.size()) + ")";
+    return out;
+}
+
+} // namespace bedrock_lod::tex

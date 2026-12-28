@@ -217,6 +217,31 @@ catch (...) {
     return -1;
 }
 
+std::vector<std::string> activePackDirs(const std::string& worldDir) {
+    std::vector<std::string> out;
+    if (worldDir.empty()) return out;
+    for (const auto& id : activeIds(worldDir)) {
+        const fs::path p = findPack(worldDir, id);
+        if (!p.empty()) out.push_back(p.string());
+    }
+    return out;
+}
+
+bool decodeImage(const uint8_t* data, size_t size, Image& out) {
+    int w = 0, h = 0, n = 0;
+    if (size > (16u << 20) || !stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &n) ||
+        w <= 0 || h <= 0 || w > 2048 || h > 16384) {
+        return false;
+    }
+    unsigned char* px = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &n, 4);
+    if (!px) return false;
+    out.w = w;
+    out.h = h;
+    out.rgba.assign(px, px + static_cast<size_t>(w) * h * 4);
+    stbi_image_free(px);
+    return true;
+}
+
 void overrideBlock(std::string_view blockName, uint8_t& r, uint8_t& g, uint8_t& b,
                    BlockMaterialClass material, uint8_t flags) noexcept {
     const auto t = current();

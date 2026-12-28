@@ -73,6 +73,8 @@ private:
     std::string                   mPackSignature;
     std::string                   mPackWorldDir;
     std::future<int>              mPackLoad;
+    uint64_t                      mTextureFrames{0};
+    bool                          mTexturesDisabledByGuard{false};
     Vec3d                         mLastPlayerPos{};
     int                           mCurrentDimensionId{0};
     bool                          mHasPlayerPos{false};

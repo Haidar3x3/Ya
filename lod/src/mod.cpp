@@ -2,6 +2,7 @@
 #include <fstream>
 #include <algorithm>
 #include "bedrock_lod/pack_colors.hpp"
+#include "bedrock_lod/textured_draw.hpp"
 #include "bedrock_lod/save_reader.hpp"
 #include "bedrock_lod/mod.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
@@ -87,6 +88,8 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodBrightnessPercent), "50", "130", "1"));
     b.node(makeNode("hideRadiusChunks", "general", "Hide LOD Within (0 = auto)", "0 = follow your render distance.",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.hideRadiusChunks), "0", "28", "1"));
+    b.node(makeNode("realTextures", "general", "Real Textures (experimental)", "Block textures on LOD. Simple / Fancy graphics only.",
+                    ConfigControlTypeV2::Toggle, cfg.realTextures ? "true" : "false"));
     b.node(makeNode("applyRecommendedPreset", "general", "Apply Recommended Preset", "Sets balanced v2.7.0 defaults (512m, 40k quads, verify solid + fill blank).",
                     ConfigControlTypeV2::Button, "true"));
     b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks (up to 4096).",
@@ -282,6 +285,15 @@ bool BedrockLodMod::load() {
             }
         }
     }
+    // If the game died shortly after real textures were switched on, start with them off.
+    {
+        std::error_code guardEc;
+        if (std::filesystem::remove(mDataDir + "/textures_guard", guardEc) && mConfig.realTextures) {
+            mConfig.realTextures = false;
+            rememberUserSetting("realTextures", "false");
+            mTexturesDisabledByGuard = true;
+        }
+    }
     // eglSwapBuffers is unsafe next to RenderDragon/Vulkan.
     mConfig.enableEglHook = false;
 
@@ -318,7 +330,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.12 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.8.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -535,6 +547,8 @@ void BedrockLodMod::registerModMenu() {
         } else if (key == "strictChunkSolidCheck") {
             mConfig.strictChunkSolidCheck = parseBoolStr(value);
             BedrockHooks::resetCapturedHistory();
+        } else if (key == "realTextures") {
+            mConfig.realTextures = parseBoolStr(value);
         } else if (key == "fillBlankLoadedChunks") {
             mConfig.fillBlankLoadedChunks = parseBoolStr(value);
         } else if (key == "emptyChunkRetryTicks") {
@@ -595,9 +609,11 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.12 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.8.0 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
+        .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
+                mConfig.realTextures ? "true" : "false")
         .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
         .config("lodBrightnessPercent", "LOD Brightness (%)", ConfigType::SliderInt,
                 std::to_string(mConfig.lodBrightnessPercent), "50", "130")
@@ -670,6 +686,8 @@ void BedrockLodMod::registerModMenu() {
         ok = fb.description("Distant Overworld LOD settings")
                .defaultEnabled(mConfig.enabled)
                .hideInHudEditor(true)
+               .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
+                       mConfig.realTextures ? "true" : "false")
                .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
                .config("lodBrightnessPercent", "LOD Brightness (%)", ConfigType::SliderInt,
                        std::to_string(mConfig.lodBrightnessPercent), "50", "130")
@@ -988,16 +1006,52 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     // The LOD is built from Overworld terrain, so draw nothing in the End or the Nether.
     if (mCurrentDimensionId != 0 || BedrockHooks::currentDimensionId() != 0) return;
 
+    bool textures = false;
+#if defined(__ANDROID__)
+    if (mTexturesDisabledByGuard) {
+        mTexturesDisabledByGuard = false;
+        BedrockHooks::instance().appendDiagLog("[tex] the game closed last time with Real Textures on, so it is off now");
+    }
+    if (mConfig.realTextures) {
+        const std::string guard = mDataDir + "/textures_guard";
+        if (mTextureFrames == 0) std::ofstream(guard) << "on";
+        if (textured::setEnabled(true)) {
+            textures = textured::beginFrame(mPackWorldDir, mPackSignature, ctx.view.cameraPos.x,
+                                            ctx.view.cameraPos.y, ctx.view.cameraPos.z);
+        }
+        if (++mTextureFrames == 1800) {  // survived about half a minute
+            std::error_code ec;
+            std::filesystem::remove(guard, ec);
+        }
+    } else if (mTextureFrames != 0) {
+        mTextureFrames = 0;
+        textured::setEnabled(false);
+        std::error_code ec;
+        std::filesystem::remove(mDataDir + "/textures_guard", ec);
+    }
+    if (const std::string lines = textured::takeLog(); !lines.empty()) {
+        BedrockHooks::instance().appendDiagLog(lines);
+    }
+#endif
+
     mRenderer->renderViaTessellator(
         ctx.view,
         mConfig,
         ctx.screenContext,
         ctx.tessellator,
         ctx.material,
+#if defined(__ANDROID__)
+        textures ? textured::captureFns() : ctx.tessFns,
+#else
         ctx.tessFns,
+#endif
         stats,
         &BedrockHooks::isChunkLoadedInVanilla,
         hasGrid ? &mLoadedGrid : nullptr);
+#if defined(__ANDROID__)
+    if (textures) textured::publish();
+#endif
+    (void)textures;
 
     if (now - mLastDiagDumpMs >= 5000.0) {
         mLastDiagDumpMs = now;

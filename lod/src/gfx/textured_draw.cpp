@@ -1,0 +1,531 @@
+#include "bedrock_lod/textured_draw.hpp"
+
+#if defined(__ANDROID__)
+
+#include "bedrock_lod/tex_layers.hpp"
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <future>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace bedrock_lod::textured {
+namespace {
+
+// ------------------------------------------------------------ the game's imported functions
+
+struct Lib {
+    uintptr_t base{0};
+    const ElfW(Dyn)* dyn{nullptr};
+};
+
+Lib findGame() {
+    Lib lib;
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* data) {
+            const std::string_view path = info->dlpi_name ? info->dlpi_name : "";
+            if (path.find("libminecraftpe.so") == std::string_view::npos) return 0;
+            auto& out = *static_cast<Lib*>(data);
+            out.base = info->dlpi_addr;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+                    out.dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            }
+            return 1;
+        },
+        &lib);
+    return lib;
+}
+
+void** findImport(const Lib& lib, std::string_view symbol) {
+    if (!lib.dyn) return nullptr;
+    const ElfW(Sym)* symbols = nullptr;
+    const char* strings = nullptr;
+    const ElfW(Rela) *plt = nullptr, *rela = nullptr;
+    size_t pltSize = 0, relaSize = 0;
+    const auto address = [&](ElfW(Addr) v) { return v < lib.base ? lib.base + v : static_cast<uintptr_t>(v); };
+    for (const ElfW(Dyn)* d = lib.dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB: symbols = reinterpret_cast<const ElfW(Sym)*>(address(d->d_un.d_ptr)); break;
+            case DT_STRTAB: strings = reinterpret_cast<const char*>(address(d->d_un.d_ptr)); break;
+            case DT_JMPREL: plt = reinterpret_cast<const ElfW(Rela)*>(address(d->d_un.d_ptr)); break;
+            case DT_PLTRELSZ: pltSize = d->d_un.d_val; break;
+            case DT_RELA: rela = reinterpret_cast<const ElfW(Rela)*>(address(d->d_un.d_ptr)); break;
+            case DT_RELASZ: relaSize = d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symbols || !strings) return nullptr;
+    for (const auto& [table, bytes] : {std::pair{plt, pltSize}, std::pair{rela, relaSize}}) {
+        for (size_t i = 0; table && i < bytes / sizeof(ElfW(Rela)); ++i) {
+            const auto index = ELF64_R_SYM(table[i].r_info);
+            if (index && symbol == strings + symbols[index].st_name)
+                return reinterpret_cast<void**>(lib.base + table[i].r_offset);
+        }
+    }
+    return nullptr;
+}
+
+bool writePointer(void** at, void* value) {
+    const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(at) & ~(page - 1);
+    if (mprotect(reinterpret_cast<void*>(begin), page, PROT_READ | PROT_WRITE) != 0) return false;
+    __atomic_store_n(at, value, __ATOMIC_RELEASE);
+    return true;
+}
+
+// ------------------------------------------------------------ shared between the two threads
+
+struct Vertex {
+    float x, y, z;
+    uint8_t r, g, b, a;
+    float layer, face;
+};
+
+std::mutex gMutex;
+std::vector<Vertex> gBuilding;   // world thread only
+std::vector<Vertex> gPublished;  // guarded by gMutex
+double gCam[3]{};                // camera of gPublished, guarded
+double gBuildCam[3]{};
+std::chrono::steady_clock::time_point gPublishedAt{};  // guarded
+std::vector<uint8_t> gLayers;    // guarded; uploaded by the draw thread
+bool gLayersDirty{false};
+std::string gLogText;            // guarded
+std::atomic<uint64_t> gFrame{0};
+std::atomic<uint64_t> gTerrainSeenAt{0};
+std::atomic<bool> gBroken{false};
+std::atomic<bool> gOn{false};
+
+void addLog(const std::string& line) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    gLogText += (gLogText.empty() ? "" : "\n") + line;
+}
+
+// ------------------------------------------------------------ collecting quads
+
+uint8_t gColour[4]{255, 255, 255, 255};
+float gLayer{0.0f}, gFace{1.0f};
+
+void capBegin(void*, void*, int, int, int) {}
+void capFlush(void*, void*, void*, char*) {}
+void capColor(void*, float r, float g, float b, float a) {
+    auto byte = [](float v) { return static_cast<uint8_t>(v <= 0 ? 0 : v >= 1 ? 255 : v * 255.0f); };
+    gColour[0] = byte(r), gColour[1] = byte(g), gColour[2] = byte(b), gColour[3] = byte(a);
+}
+void capVertex(void*, float x, float y, float z) {
+    if (gBuilding.size() < 400000)
+        gBuilding.push_back({x, y, z, gColour[0], gColour[1], gColour[2], gColour[3], gLayer, gFace});
+}
+void capInfo(void*, int r, int g, int b, int face, bool water) {
+    gLayer = static_cast<float>(tex::layerFor(r, g, b, face, water));
+    gFace = static_cast<float>(face);
+}
+
+// ------------------------------------------------------------ drawing
+
+struct Terrain {
+    bool is{false};
+    GLint view{-1}, proj{-1}, viewProj{-1}, model{-1};
+};
+std::unordered_map<GLuint, Terrain> gPrograms;  // draw thread only
+
+const Terrain& study(GLuint id) {
+    auto it = gPrograms.find(id);
+    if (it != gPrograms.end()) return it->second;
+    Terrain t;
+    GLint count = 0;
+    glGetProgramiv(id, GL_ACTIVE_UNIFORMS, &count);
+    std::unordered_map<std::string, bool> names;
+    for (GLint i = 0; i < count; ++i) {
+        char text[128]{};
+        GLsizei length = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveUniform(id, static_cast<GLuint>(i), sizeof text - 1, &length, &size, &type, text);
+        std::string name = text;
+        if (const size_t cut = name.find('['); cut != std::string::npos) name.resize(cut);
+        names[name] = true;
+    }
+    const auto has = [&](const char* n) { return names.count(n) != 0; };
+    const auto where = [&](const char* n) { return has(n) ? glGetUniformLocation(id, n) : -1; };
+    t.view = where("u_view"), t.proj = where("u_proj"), t.viewProj = where("u_viewProj"), t.model = where("u_model");
+    // The game's chunk material in Simple / Fancy (not Vibrant Visuals, which writes several targets).
+    t.is = t.model >= 0 && glGetAttribLocation(id, "i_data1") < 0 && has("s_MatTexture") && !has("Bones") &&
+           !has("MatColor") && !has("CurrentColor") && !has("TileLightColor") && !has("TileLightIntensity") &&
+           !has("UVAnimation") && !has("BlockLightColor") &&
+           (has("RenderChunkFogAlpha") || has("s_LightMapTexture") || has("s_SeasonsTexture") || has("ViewPositionAndTime")) &&
+           glGetFragDataLocation(id, "bgfx_FragData2") < 0;
+    return gPrograms.emplace(id, t).first->second;
+}
+
+constexpr const char* kVertexShader = R"(#version 300 es
+layout(location = 0) in highp vec3 aPos;
+layout(location = 1) in lowp vec4 aColour;
+layout(location = 2) in mediump vec2 aInfo;
+uniform highp mat4 uViewProj;
+uniform highp vec3 uShift;
+uniform highp vec3 uOrigin;
+out lowp vec4 vColour;
+out highp vec3 vUv;
+void main() {
+    highp vec3 p = aPos - uShift;
+    highp vec3 w = p + uOrigin;
+    int face = int(aInfo.y + 0.5);
+    highp vec2 uv = face <= 1 ? w.xz : (face <= 3 ? vec2(w.x, -w.y) : vec2(w.z, -w.y));
+    vUv = vec3(uv, aInfo.x);
+    vColour = aColour;
+    gl_Position = uViewProj * vec4(p, 1.0);
+}
+)";
+constexpr const char* kFragmentShader = R"(#version 300 es
+precision highp float;
+uniform mediump sampler2DArray uTex;
+in lowp vec4 vColour;
+in highp vec3 vUv;
+out vec4 oColour;
+void main() {
+    float d = texture(uTex, vec3(vUv.xy, floor(vUv.z + 0.5))).r * 2.0;
+    oColour = vec4(vColour.rgb * d, vColour.a);
+}
+)";
+
+GLuint gProg = 0, gVao = 0, gVbo = 0, gIbo = 0, gTex = 0;
+GLint gUViewProj = -1, gUShift = -1, gUOrigin = -1;
+size_t gIndexed = 0;
+
+GLuint compile(GLenum kind, const char* source) {
+    const GLuint s = glCreateShader(kind);
+    glShaderSource(s, 1, &source, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char text[512]{};
+        glGetShaderInfoLog(s, sizeof text - 1, nullptr, text);
+        addLog(std::string("[tex] shader failed: ") + text);
+    }
+    return s;
+}
+
+bool makeObjects() {
+    if (gProg) return true;
+    const GLuint v = compile(GL_VERTEX_SHADER, kVertexShader), f = compile(GL_FRAGMENT_SHADER, kFragmentShader);
+    const GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    gProg = p;
+    gUViewProj = glGetUniformLocation(p, "uViewProj");
+    gUShift = glGetUniformLocation(p, "uShift");
+    gUOrigin = glGetUniformLocation(p, "uOrigin");
+    glGenVertexArrays(1, &gVao);
+    glGenBuffers(1, &gVbo);
+    glGenBuffers(1, &gIbo);
+    glGenTextures(1, &gTex);
+    return true;
+}
+
+// column-major 4x4
+void multiply(const float* a, const float* b, float* out) {
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+}
+
+/// Called right after a terrain draw of the game, with its state still set.
+void drawLod(GLuint gameProgram, const Terrain& t) {
+    GLboolean mask[4]{};
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    if (!mask[0] && !mask[1] && !mask[2]) return;
+
+    float joined[16];
+    if (t.view >= 0 && t.proj >= 0) {
+        float view[16], proj[16];
+        glGetUniformfv(gameProgram, t.view, view);
+        glGetUniformfv(gameProgram, t.proj, proj);
+        if (std::fabs(proj[11]) < 0.5f) return;  // not the player's perspective camera
+        multiply(proj, view, joined);
+    } else if (t.viewProj >= 0) {
+        glGetUniformfv(gameProgram, t.viewProj, joined);
+        if (std::fabs(joined[3]) + std::fabs(joined[7]) + std::fabs(joined[11]) < 0.5f) return;
+    } else {
+        return;
+    }
+    float model[16];
+    glGetUniformfv(gameProgram, t.model, model);
+    gTerrainSeenAt.store(gFrame.load());
+
+    static std::vector<Vertex> mine;
+    std::vector<uint8_t> layers;
+    double cam[3];
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        // Nothing new for a while means the LOD is switched off or in another dimension.
+        if (std::chrono::steady_clock::now() - gPublishedAt < std::chrono::milliseconds(500)) mine = gPublished;
+        else mine.clear();
+        std::memcpy(cam, gCam, sizeof cam);
+        if (gLayersDirty) {
+            layers = gLayers;
+            gLayersDirty = false;
+        }
+    }
+
+    // Chunk sections stand on multiples of 16, which shows where exactly this frame's camera is.
+    float shift[3]{0, 0, 0};
+    float off[3];
+    bool good = true;
+    for (int i = 0; i < 3; ++i) {
+        const double at = model[12 + i] + cam[i];
+        off[i] = static_cast<float>(std::round(at / 16.0) * 16.0 - at);
+        good = good && std::fabs(off[i]) < 6.0f;
+    }
+    if (good) std::memcpy(shift, off, sizeof shift);
+
+    GLint program = 0, vao = 0, buffer = 0, unit = 0, texture = 0, sampler = 0, unpack = 0, align = 4, rowLen = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLen);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &texture);
+    glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+    const GLboolean cull = glIsEnabled(GL_CULL_FACE), blend = glIsEnabled(GL_BLEND);
+    GLint blendSrc = 0, blendDst = 0, blendSrcA = 0, blendDstA = 0;
+    glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrc);
+    glGetIntegerv(GL_BLEND_DST_RGB, &blendDst);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcA);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstA);
+
+    if (makeObjects()) {
+        if (!layers.empty()) {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, gTex);
+            glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, tex::kSize, tex::kSize, tex::kLayers, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, layers.data());
+            glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        }
+        const size_t quads = mine.size() / 4;
+        if (quads > 0) {
+            glUseProgram(gProg);
+            glBindVertexArray(gVao);
+            glBindBuffer(GL_ARRAY_BUFFER, gVbo);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mine.size() * sizeof(Vertex)), mine.data(), GL_STREAM_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gIbo);
+            if (quads > gIndexed) {
+                std::vector<uint32_t> idx;
+                idx.reserve(quads * 6);
+                for (uint32_t q = 0; q < quads; ++q)
+                    for (uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) idx.push_back(q * 4 + k);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(idx.size() * 4), idx.data(), GL_STATIC_DRAW);
+                gIndexed = quads;
+            }
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(0));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void*>(12));
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(16));
+            glBindTexture(GL_TEXTURE_2D_ARRAY, gTex);
+            glBindSampler(0, 0);
+            glUniformMatrix4fv(gUViewProj, 1, GL_FALSE, joined);
+            glUniform3f(gUShift, shift[0], shift[1], shift[2]);
+            // Camera position within one block, so textures stay fixed to the world.
+            auto wrap = [](double v) { return static_cast<float>(v - std::floor(v / 16.0) * 16.0); };
+            glUniform3f(gUOrigin, wrap(cam[0]), wrap(cam[1]), wrap(cam[2]));
+            glDisable(GL_CULL_FACE);
+            glEnable(GL_BLEND);  // only water has alpha below one
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            // Depth test, depth write and depth direction stay as the game set them for terrain.
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(quads * 6), GL_UNSIGNED_INT, nullptr);
+        }
+    } else {
+        gBroken = true;
+    }
+
+    cull ? glEnable(GL_CULL_FACE) : glDisable(GL_CULL_FACE);
+    blend ? glEnable(GL_BLEND) : glDisable(GL_BLEND);
+    glBlendFuncSeparate(blendSrc, blendDst, blendSrcA, blendDstA);
+    glBindVertexArray(static_cast<GLuint>(vao));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(buffer));
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack));
+    glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLen);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(texture));
+    glBindSampler(0, static_cast<GLuint>(sampler));
+    glActiveTexture(static_cast<GLenum>(unit));
+    glUseProgram(static_cast<GLuint>(program));
+}
+
+// ------------------------------------------------------------ hooks
+
+bool gDrawnThisFrame = false;  // draw thread
+std::chrono::steady_clock::time_point gLastDraw{};
+bool gHaveSwapHook = false;
+
+using Elements = void (*)(GLenum, GLsizei, GLenum, const void*);
+using Arrays = void (*)(GLenum, GLint, GLsizei);
+using Swap = EGLBoolean (*)(EGLDisplay, EGLSurface);
+Elements oElements{};
+Arrays oArrays{};
+Swap oSwap{};
+
+void afterDraw() {
+    if (!gOn.load(std::memory_order_relaxed) || gBroken.load(std::memory_order_relaxed)) return;
+    if (gDrawnThisFrame) {
+        if (gHaveSwapHook) return;
+        if (std::chrono::steady_clock::now() - gLastDraw < std::chrono::milliseconds(6)) return;
+    }
+    GLint id = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &id);
+    if (id <= 0) return;
+    const Terrain& t = study(static_cast<GLuint>(id));
+    if (!t.is) return;
+    const uint64_t before = gTerrainSeenAt.load();
+    drawLod(static_cast<GLuint>(id), t);
+    if (gTerrainSeenAt.load() != before || before == gFrame.load()) {
+        gDrawnThisFrame = true;
+        gLastDraw = std::chrono::steady_clock::now();
+    }
+}
+
+void hElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+    oElements(mode, count, type, indices);
+    afterDraw();
+}
+void hArrays(GLenum mode, GLint first, GLsizei count) {
+    oArrays(mode, first, count);
+    afterDraw();
+}
+EGLBoolean hSwap(EGLDisplay d, EGLSurface s) {
+    gDrawnThisFrame = false;
+    return oSwap(d, s);
+}
+
+bool gHooked = false;
+
+bool hook(const Lib& lib, const char* name, void* mine, void** original) {
+    void** at = findImport(lib, name);
+    if (!at || !*at) return false;
+    if (*at == mine) return true;
+    *original = *at;
+    return writePointer(at, mine);
+}
+
+std::future<void> gLoad;
+std::string gWorld;
+
+} // namespace
+
+bool setEnabled(bool on) {
+    gOn = on;
+    if (!on || gHooked) return true;
+    // The hooks stay once in place; switched off they only pass calls through.
+    const Lib lib = findGame();
+    gHaveSwapHook = hook(lib, "eglSwapBuffers", reinterpret_cast<void*>(&hSwap), reinterpret_cast<void**>(&oSwap));
+    const bool a = hook(lib, "glDrawElements", reinterpret_cast<void*>(&hElements), reinterpret_cast<void**>(&oElements));
+    const bool b = hook(lib, "glDrawArrays", reinterpret_cast<void*>(&hArrays), reinterpret_cast<void**>(&oArrays));
+    gHooked = a || b;
+    addLog(std::string("[tex] draw hooks: elements=") + (a ? "OK" : "no") + " arrays=" + (b ? "OK" : "no") +
+           " swap=" + (gHaveSwapHook ? "OK" : "no"));
+    return gHooked;
+}
+
+bool beginFrame(const std::string& worldDir, const std::string& packs, double x, double y, double z) {
+    if (!gOn.load() || !gHooked || gBroken.load()) return false;
+    const uint64_t frame = ++gFrame;
+    gBuildCam[0] = x, gBuildCam[1] = y, gBuildCam[2] = z;
+    const std::string key = worldDir + "|" + packs;
+    if (key != gWorld || !gLoad.valid()) {
+        const bool busy = gLoad.valid() && gLoad.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        if (!worldDir.empty() && !busy) {
+            gWorld = key;
+            gLoad = std::async(std::launch::async, [worldDir] {
+                try {
+                    std::string report;
+                    auto layers = tex::buildLayers(worldDir, "/data/data/org.levimc.launcher/files", report);
+                    {
+                        std::lock_guard<std::mutex> lock(gMutex);
+                        gLayers = std::move(layers);
+                        gLayersDirty = true;
+                    }
+                    addLog("[tex] " + report);
+                } catch (...) {
+                    addLog("[tex] could not read textures");
+                }
+            });
+        }
+    }
+    const bool loaded = gLoad.valid() && gLoad.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    const uint64_t seen = gTerrainSeenAt.load();
+    const bool ready = loaded && seen != 0 && frame - seen < 30;
+    static bool was = false;
+    static uint64_t since = 0;
+    if (since == 0) since = frame;
+    if (ready != was) {
+        was = ready;
+        addLog(ready ? "[tex] textured drawing is on" : "[tex] textured drawing paused (game terrain not seen)");
+    }
+    if (!ready && frame - since == 600) {
+        addLog("[tex] no chunk draw recognised yet (Vibrant Visuals is not supported); using plain LOD");
+    }
+    return ready;
+}
+
+const TessellatorFns& captureFns() {
+    static const TessellatorFns fns = [] {
+        TessellatorFns f;
+        f.begin = capBegin;
+        f.color = capColor;
+        f.vertex = capVertex;
+        f.renderMeshImmediately2 = capFlush;
+        f.quadInfo = capInfo;
+        return f;
+    }();
+    gBuilding.clear();
+    return fns;
+}
+
+void publish() {
+    std::lock_guard<std::mutex> lock(gMutex);
+    gPublished.swap(gBuilding);
+    std::memcpy(gCam, gBuildCam, sizeof gCam);
+    gPublishedAt = std::chrono::steady_clock::now();
+}
+
+std::string takeLog() {
+    std::lock_guard<std::mutex> lock(gMutex);
+    std::string out;
+    out.swap(gLogText);
+    return out;
+}
+
+} // namespace bedrock_lod::textured
+
+#endif // __ANDROID__
