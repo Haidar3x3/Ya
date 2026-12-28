@@ -16,6 +16,7 @@
 
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
+#include <chrono>
 #include <dlfcn.h>
 #endif
 
@@ -1281,10 +1282,18 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         // What the game really draws can be much smaller than what it has loaded.
         const int userR = gHideRadiusChunks.load(std::memory_order_relaxed);  // 0 = automatic
         const int viewR = gGameViewChunks.load(std::memory_order_relaxed);
-        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 1 : fogR);
+        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 2 : fogR);
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
+        // Loaded is not the same as visible: a slow phone builds a chunk's mesh seconds after it
+        // loads. Keep the LOD under each new chunk until it has been ready for a while.
+        constexpr auto kSettle = std::chrono::milliseconds(3000);
+        static std::unordered_map<ChunkKey, std::chrono::steady_clock::time_point, ChunkKeyHash> readySince;
+        const auto nowTime = std::chrono::steady_clock::now();
+        for (auto it = readySince.begin(); it != readySince.end();) {
+            it = fresh.count(it->first) ? std::next(it) : readySince.erase(it);
+        }
         for (const auto& k : fresh) {
             const int dx = k.x - pcx, dz = k.z - pcz;
             bool surrounded = true;  // all 8 neighbours, or the game may not have built it yet
@@ -1293,7 +1302,13 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
                     surrounded = fresh.count({k.x + ox, k.z + oz}) != 0;
             const bool inRange = dx * dx + dz * dz <= drawnR * drawnR;
             const bool nearPlayer = std::abs(dx) <= 2 && std::abs(dz) <= 2;
-            if (nearPlayer || (surrounded && inRange)) {
+            bool settled = false;
+            if (surrounded && inRange) {
+                settled = nowTime - readySince.try_emplace(k, nowTime).first->second >= kSettle;
+            } else {
+                readySince.erase(k);
+            }
+            if (nearPlayer || settled) {
                 drawn.insert(k);
                 drawnGrid.mark(k.x, k.z);
             } else {
@@ -1739,7 +1754,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.6 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.7 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
