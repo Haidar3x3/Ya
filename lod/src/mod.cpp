@@ -199,6 +199,16 @@ void rememberUserSetting(std::string_view key, std::string_view value) {
     out << "}\n";
 }
 
+int readFieldOfView(const std::vector<std::string>& worldsDirs) {
+    for (const auto& worlds : worldsDirs) {
+        std::ifstream in(std::filesystem::path(worlds).parent_path() / "minecraftpe" / "options.txt");
+        for (std::string line; std::getline(in, line);) {
+            if (line.rfind("gfx_field_of_view:", 0) == 0) return std::atoi(line.c_str() + 18);
+        }
+    }
+    return 0;
+}
+
 int readViewDistanceChunks(const std::vector<std::string>& worldsDirs) {
     for (const auto& worlds : worldsDirs) {
         std::ifstream in(std::filesystem::path(worlds).parent_path() / "minecraftpe" / "options.txt");
@@ -330,7 +340,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.8.2 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.8.3 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -589,6 +599,7 @@ void BedrockLodMod::registerModMenu() {
             applyConfigChange(false);
             BedrockHooks::instance().appendDiagLog(
                 "[modmenu] Applied v2.7.0 Recommended Preset (512m, 40k quads, verify solid + fill blank, vibrance=1.12)");
+            mMenuStale = true;  // re-registered outside this callback
             return;
         } else if (key == "clearLodCache") {
             BedrockHooks::resetCapturedHistory();
@@ -609,7 +620,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.8.2 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.8.3 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -962,11 +973,16 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
         }
     }
 
+    if (mMenuStale.exchange(false)) {
+        unregisterModMenu();
+        registerModMenu();
+    }
     // Read the real render distance from the game's own options file.
     static double lastViewReadMs = -1.0e9;
     if (now - lastViewReadMs >= 5000.0) {
         lastViewReadMs = now;
         static int lastChunks = -1;
+        BedrockHooks::setFieldOfView(readFieldOfView(candidateMinecraftWorldsDirs(mConfigDir, mDataDir)));
         const int chunks = readViewDistanceChunks(candidateMinecraftWorldsDirs(mConfigDir, mDataDir));
         if (chunks != lastChunks) {
             lastChunks = chunks;

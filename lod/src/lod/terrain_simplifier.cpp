@@ -619,6 +619,17 @@ LodSectionMesh TerrainSimplifier::buildMesh(
         }
     }
 
+    // Coarse cells are 2, 4, 8... blocks wide: give dry land heights on the same grid so they stay
+    // cubes. Rounding up keeps shores above the water.
+    if (const int cube = blockStepForLevel(self.pos.level); cube > 1) {
+        for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
+            auto& cell = opaqueGrid[i];
+            if (!cell.valid || waterGrid[i].valid) continue;
+            const int up = cell.maxY >= 0 ? (cell.maxY + cube - 1) / cube : cell.maxY / cube;
+            cell.maxY = static_cast<int16_t>(up * cube);
+        }
+    }
+
     // Sun-lit directional slope hillshading + self-AO for crisp LLLayerRidge-style depth:
     // flat planes (dhdx==0 && dhdz==0) keep 1.00x albedo so greedy meshing collapses 512 -> 2 tris.
     // Quantize AO and distant LOD1+ RGB buckets so greedy meshing merges far larger rectangles.

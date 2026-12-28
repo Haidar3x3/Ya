@@ -27,11 +27,18 @@ struct TessellatorFns {
     }
 };
 
+// LOD vertices are pushed this much further from the camera: same pixels on screen, but real
+// terrain always wins the depth test where the two overlap. No gaps, no distortion.
+inline constexpr float kLodDepthPush = 1.004f;
+
 struct RenderViewParams {
     Vec3d                 cameraPos{};
     Vec3f                 cameraForward{0.0f, 0.0f, 1.0f}; // Normalized horizontal or 3D look direction
     float                 cameraHorizWeight{1.0f};         // cos(pitch) — disables horizontal cone cull when looking straight up/down
     bool                  hasCameraForward{false};
+    float                 cameraPitchDeg{0.0f};              // positive looks down
+    float                 tanHalfFovX{0.0f};                 // 0 = unknown, use the wide cone
+    float                 tanHalfFovY{0.0f};
     std::array<float, 16> viewProjColumnMajor{
         1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
     };

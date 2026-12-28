@@ -80,6 +80,7 @@ private:
     bool                          mHasPlayerPos{false};
     bool                          mDemoSeeded{false};
     bool                          mModMenuRegistered{false};
+    std::atomic<bool>             mMenuStale{false};
     bool                          mEnabled{false};
 };
 

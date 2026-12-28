@@ -559,6 +559,8 @@ std::atomic<int>      gLodMaxDistBlocks{640};
 std::atomic<int>      gHideRadiusChunks{5};
 std::atomic<int>      gGameViewChunks{0};  // render distance from options.txt, 0 = unknown
 std::atomic<int>      gDeviceViewChunks{0}; // radius of the area the game actually has loaded
+std::atomic<int>      gFieldOfViewDeg{70};
+std::atomic<float>    gCameraPitch{0.0f};
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
 std::atomic<float>    gLastVanillaFogEnd{128.0f};
@@ -1371,6 +1373,7 @@ void updateCameraStateFromPlayer(void* player, Vec3Raw& outPos) {
             gCameraFwdX.store(hfx, std::memory_order_relaxed);
             gCameraFwdZ.store(hfz, std::memory_order_relaxed);
             gCameraHorizWeight.store(std::cos(pitchRad), std::memory_order_relaxed);
+            gCameraPitch.store(pitchDeg, std::memory_order_relaxed);
             gHasCameraForward.store(true, std::memory_order_relaxed);
         }
     }
@@ -1557,6 +1560,14 @@ void hook_renderLevel(void* levelRenderer, void* screenContext, void* view) {
     };
     ctx.view.cameraHorizWeight = gCameraHorizWeight.load(std::memory_order_relaxed);
     ctx.view.hasCameraForward  = gHasCameraForward.load(std::memory_order_relaxed);
+    ctx.view.cameraPitchDeg    = gCameraPitch.load(std::memory_order_relaxed);
+    {
+        // Phones are very wide (up to about 2.3:1). The margin covers the sprint zoom and fast turns.
+        const float fov = static_cast<float>(gFieldOfViewDeg.load(std::memory_order_relaxed));
+        const float tanY = std::tan(std::min(fov + 12.0f, 130.0f) * 0.5f * 3.14159265f / 180.0f);
+        ctx.view.tanHalfFovY = tanY;
+        ctx.view.tanHalfFovX = tanY * 2.3f;
+    }
     const float fogLum = 0.2126f * fogR + 0.7152f * fogG + 0.0722f * fogB;
     ctx.view.vanillaRenderDistance = viewChunks > 0 ? static_cast<float>(viewChunks * 16) : vanillaFogEnd;
     ctx.view.fogStart       = std::max(vanillaFogEnd, lodMax * 0.80f);
@@ -1635,6 +1646,10 @@ bool BedrockHooks::copyLoadedChunkGrid(LoadedChunkGrid& outGrid) noexcept {
 
 float BedrockHooks::loadedVanillaRadiusBlocks() noexcept {
     return gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed);
+}
+
+void BedrockHooks::setFieldOfView(int degrees) noexcept {
+    if (degrees >= 30 && degrees <= 110) gFieldOfViewDeg.store(degrees, std::memory_order_relaxed);
 }
 
 void BedrockHooks::setGameViewChunks(int chunks) noexcept {
@@ -1784,7 +1799,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.8.2 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.8.3 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

@@ -188,7 +188,7 @@ out lowp vec4 vColour;
 out highp vec3 vUv;
 void main() {
     highp vec3 p = aPos - uShift;
-    highp vec3 w = p + uOrigin;
+    highp vec3 w = aPos / 1.004 - uShift + uOrigin;  // 1.004 = kLodDepthPush
     int face = int(aInfo.y + 0.5);
     highp vec2 uv = face <= 1 ? w.xz : (face <= 3 ? vec2(w.x, -w.y) : vec2(w.z, -w.y));
     vUv = vec3(uv, aInfo.x);

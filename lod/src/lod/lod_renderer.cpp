@@ -680,8 +680,33 @@ void LodRenderer::renderViaTessellator(
         const float dist = std::sqrt(d2);
         const float halfDiag = span * 0.72f;
 
-        // Horizontal FOV cone cull: skips ~45-55% of sections strictly behind camera.
-        if (cullFov && dist > span * 1.4f) {
+        // Cull what the camera cannot see, using the game's field of view when it is known.
+        if (view.hasCameraForward && view.tanHalfFovX > 0.0f) {
+            const float pitch = view.cameraPitchDeg * (3.14159265f / 180.0f);
+            const float cp = std::cos(pitch), sp = std::sin(pitch);
+            const float fx = view.cameraForward.x, fz = view.cameraForward.z;
+            const float y0 = -64.0f - static_cast<float>(view.cameraPos.y);
+            const float y1 = 320.0f - static_cast<float>(view.cameraPos.y);
+            int behind = 0, left = 0, right = 0, above = 0, below = 0;
+            for (int k = 0; k < 8; ++k) {
+                const float x = relOrigin.x + ((k & 1) ? span : 0.0f);
+                const float y = (k & 2) ? y1 : y0;
+                const float z = relOrigin.z + ((k & 4) ? span : 0.0f);
+                const float flat = x * fx + z * fz;
+                const float depth = flat * cp - y * sp;
+                const float side = x * -fz + z * fx;
+                const float up = flat * sp + y * cp;
+                behind += depth < 0.0f;
+                left += side < -depth * view.tanHalfFovX;
+                right += side > depth * view.tanHalfFovX;
+                above += up > depth * view.tanHalfFovY;
+                below += up < -depth * view.tanHalfFovY;
+            }
+            if (behind == 8 || left == 8 || right == 8 || above == 8 || below == 8) {
+                ++culled;
+                continue;
+            }
+        } else if (cullFov && dist > span * 1.4f) {
             const float dotFwd = cx * view.cameraForward.x + cz * view.cameraForward.z;
             if (dotFwd < dist * kFovCosMargin - halfDiag) {
                 ++culled;
@@ -1055,7 +1080,7 @@ void LodRenderer::renderViaTessellator(
         for (const auto& slice : slices) {
             if (emittedPassQuads >= passQuadBudget) break;
             // Hoist distance-scaled depth bias per section slice (saves 24k clamp/math calls/frame).
-            const float sliceBaseYBias = computeDepthBiasY(config.lodDepthBias, slice.dist, isWater, config.waterLevelInset);
+            const float sliceBaseYBias = computeDepthBiasY(config.lodDepthBias, 0.0f, isWater, config.waterLevelInset);
             const float overlayYBias   = sliceBaseYBias - (isWater ? 0.40f : 0.55f);
 
             for (size_t qi = slice.start; qi < slice.end; ++qi) {
@@ -1067,30 +1092,11 @@ void LodRenderer::renderViaTessellator(
                     ? std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f)
                     : 0.0f;
                 const float ca = 1.0f;
-                float yBias = item.isLoadedOverlay ? overlayYBias : sliceBaseYBias;
-                // Inside the game's render distance, sink LOD a full block so it cannot poke through.
+                const float yBias = item.isLoadedOverlay ? overlayYBias : sliceBaseYBias;
                 const float hx = item.relOrigin.x + q.center.x;
                 const float hz = item.relOrigin.z + q.center.z;
-                if (!isWater) {
-                    // Ease back to the true height over 64 blocks, so there is no step to see.
-                    const float past = (std::sqrt(hx * hx + hz * hz) - view.vanillaRenderDistance) / 64.0f;
-                    const float ramp = std::clamp(past, 0.0f, 1.0f);
-                    yBias = std::min(yBias, -1.1f + ramp * (sliceBaseYBias + 1.1f));
-                }
-                // Inside the render distance, pull side faces back into the block so the
-                // real face in front of them always wins the depth test.
-                float insetX = 0.0f, insetZ = 0.0f;
-                const float horiz = std::sqrt(hx * hx + hz * hz);
-                // Overlap neighbouring quads very slightly so sky cannot show between them.
-                const float grow = std::clamp(0.004f + horiz * 0.00012f, 0.004f, 0.05f);
-                // The inset must stay smaller than the overlap, or a slit opens at the foot of walls.
-                if (!isWater && horiz < view.vanillaRenderDistance + 16.0f) {
-                    const float in = grow * 0.8f;
-                    if (q.faceDir == 2)      insetZ =  in;
-                    else if (q.faceDir == 3) insetZ = -in;
-                    else if (q.faceDir == 4) insetX =  in;
-                    else if (q.faceDir == 5) insetX = -in;
-                }
+                // A hair of overlap so sky cannot sparkle between merged quads.
+                const float grow = std::clamp(0.002f + std::sqrt(hx * hx + hz * hz) * 0.00002f, 0.002f, 0.012f);
                 auto push = [grow](float v, float mid) {
                     return v > mid + 0.001f ? v + grow : (v < mid - 0.001f ? v - grow : v);
                 };
@@ -1102,9 +1108,9 @@ void LodRenderer::renderViaTessellator(
                 }
                 auto emitVert = [&](float lx, float ly, float lz) {
                     fns.vertex(tessellator,
-                               item.relOrigin.x + push(lx, midX) + insetX,
-                               item.relOrigin.y + push(ly, midY) + yBias,
-                               item.relOrigin.z + push(lz, midZ) + insetZ);
+                               (item.relOrigin.x + push(lx, midX)) * kLodDepthPush,
+                               (item.relOrigin.y + push(ly, midY) + yBias) * kLodDepthPush,
+                               (item.relOrigin.z + push(lz, midZ)) * kLodDepthPush);
                 };
 
                 const float topLy = q.pos[0].y;

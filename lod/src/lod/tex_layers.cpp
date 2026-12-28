@@ -29,8 +29,30 @@ struct GameFiles {
     std::vector<std::string> folders;  // unpacked .../resource_packs/vanilla/textures/blocks
 };
 
-GameFiles findGameFiles(const std::string& launcherFiles) {
+GameFiles findGameFiles(const std::string& worldDir, const std::string& launcherFiles) {
     std::set<std::string> apks, folders;
+    std::vector<std::string> first;  // the game's own APKs, tried before everything else
+    // LeviLauncher keeps the game as <version>/base.apk.levi, with the world under <version>/external or internal.
+    for (const char* mark : {"/external/games/", "/internal/games/", "/games/com.mojang/"}) {
+        const size_t at = worldDir.find(mark);
+        if (at == std::string::npos) continue;
+        const fs::path version = worldDir.substr(0, at);
+        std::error_code ec;
+        if (fs::exists(version / "base.apk.levi", ec)) first.push_back((version / "base.apk.levi").string());
+        for (fs::directory_iterator it(version / "splits", ec), end; !ec && it != end; it.increment(ec)) {
+            first.push_back(it->path().string());
+        }
+        break;
+    }
+    // Whatever APK the game has open right now.
+    std::error_code fdEc;
+    for (fs::directory_iterator it("/proc/self/fd", fdEc), end; !fdEc && it != end; it.increment(fdEc)) {
+        std::error_code linkEc;
+        const std::string target = fs::read_symlink(it->path(), linkEc).string();
+        if (!linkEc && target.find(".apk") != std::string::npos && target.rfind("/system", 0) != 0) {
+            apks.insert(target);
+        }
+    }
     std::ifstream maps("/proc/self/maps");
     for (std::string line; std::getline(maps, line);) {
         const size_t at = line.find('/');
@@ -65,7 +87,17 @@ GameFiles findGameFiles(const std::string& launcherFiles) {
             }
         }
     }
-    return {{apks.begin(), apks.end()}, {folders.begin(), folders.end()}};
+    std::vector<std::string> ordered = first;
+    for (const bool wanted : {true, false}) {
+        for (const auto& apk : apks) {
+            const bool likely = apk.find("mojang") != std::string::npos || apk.find("minecraft") != std::string::npos;
+            const bool other = apk.find("com.google.") != std::string::npos || apk.find("resource-cache") != std::string::npos;
+            if (!other && likely == wanted && std::find(first.begin(), first.end(), apk) == first.end()) {
+                ordered.push_back(apk);
+            }
+        }
+    }
+    return {ordered, {folders.begin(), folders.end()}};
 }
 
 // First file called name.png / name.tga anywhere below dir.
@@ -203,7 +235,7 @@ std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string&
 
     static const char* const kNames[kLayers] = {"", "grass_top", "dirt", "stone", "sand", "snow", "leaves_oak", "log_oak"};
     const auto packs = pack::activePackDirs(worldDir);
-    const GameFiles game = findGameFiles(launcherFiles);
+    const GameFiles game = findGameFiles(worldDir, launcherFiles);
     int fromPack = 0, fromGame = 0, made = 0;
     bool done[kLayers]{};
     auto finish = [&](int layer, const pack::Image& img, int& counter) {
