@@ -1082,7 +1082,7 @@ void LodRenderer::renderViaTessellator(
                 float insetX = 0.0f, insetZ = 0.0f;
                 const float horiz = std::sqrt(hx * hx + hz * hz);
                 // Overlap neighbouring quads very slightly so sky cannot show between them.
-                const float grow = std::clamp(0.02f + horiz * 0.0006f, 0.02f, 0.25f);
+                const float grow = std::clamp(0.004f + horiz * 0.00012f, 0.004f, 0.05f);
                 // The inset must stay smaller than the overlap, or a slit opens at the foot of walls.
                 if (!isWater && horiz < view.vanillaRenderDistance + 16.0f) {
                     const float in = grow * 0.8f;

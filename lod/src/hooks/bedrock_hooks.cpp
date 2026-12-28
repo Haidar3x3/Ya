@@ -1301,7 +1301,7 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         // What the game really draws can be much smaller than what it has loaded.
         const int userR = gHideRadiusChunks.load(std::memory_order_relaxed);  // 0 = automatic
         const int viewR = gGameViewChunks.load(std::memory_order_relaxed);
-        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 1 : fogR);
+        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 2 : fogR);
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
@@ -1775,7 +1775,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.8.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.8.1 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

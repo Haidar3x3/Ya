@@ -108,6 +108,8 @@ std::atomic<uint64_t> gFrame{0};
 std::atomic<uint64_t> gTerrainSeenAt{0};
 std::atomic<bool> gBroken{false};
 std::atomic<bool> gOn{false};
+std::atomic<uint32_t> gCalls[4];
+std::atomic<uint32_t> gPrograms3d{0}, gTerrainPrograms{0};
 
 void addLog(const std::string& line) {
     std::lock_guard<std::mutex> lock(gMutex);
@@ -138,6 +140,7 @@ void capInfo(void*, int r, int g, int b, int face, bool water) {
 
 struct Terrain {
     bool is{false};
+    bool instanced{false};
     GLint view{-1}, proj{-1}, viewProj{-1}, model{-1};
 };
 std::unordered_map<GLuint, Terrain> gPrograms;  // draw thread only
@@ -163,11 +166,14 @@ const Terrain& study(GLuint id) {
     const auto where = [&](const char* n) { return has(n) ? glGetUniformLocation(id, n) : -1; };
     t.view = where("u_view"), t.proj = where("u_proj"), t.viewProj = where("u_viewProj"), t.model = where("u_model");
     // The game's chunk material in Simple / Fancy (not Vibrant Visuals, which writes several targets).
-    t.is = t.model >= 0 && glGetAttribLocation(id, "i_data1") < 0 && has("s_MatTexture") && !has("Bones") &&
+    t.instanced = glGetAttribLocation(id, "i_data1") >= 0;
+    t.is = (t.model >= 0 || t.instanced) && has("s_MatTexture") && !has("Bones") &&
            !has("MatColor") && !has("CurrentColor") && !has("TileLightColor") && !has("TileLightIntensity") &&
            !has("UVAnimation") && !has("BlockLightColor") &&
            (has("RenderChunkFogAlpha") || has("s_LightMapTexture") || has("s_SeasonsTexture") || has("ViewPositionAndTime")) &&
            glGetFragDataLocation(id, "bgfx_FragData2") < 0;
+    if (has("s_MatTexture")) ++gPrograms3d;
+    if (t.is) ++gTerrainPrograms;
     return gPrograms.emplace(id, t).first->second;
 }
 
@@ -269,8 +275,9 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
     } else {
         return;
     }
-    float model[16];
-    glGetUniformfv(gameProgram, t.model, model);
+    float model[16]{};
+    const bool placed = t.model >= 0 && !t.instanced;
+    if (placed) glGetUniformfv(gameProgram, t.model, model);
     gTerrainSeenAt.store(gFrame.load());
 
     static std::vector<Vertex> mine;
@@ -291,7 +298,7 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
     // Chunk sections stand on multiples of 16, which shows where exactly this frame's camera is.
     float shift[3]{0, 0, 0};
     float off[3];
-    bool good = true;
+    bool good = placed;
     for (int i = 0; i < 3; ++i) {
         const double at = model[12 + i] + cam[i];
         off[i] = static_cast<float>(std::round(at / 16.0) * 16.0 - at);
@@ -415,12 +422,29 @@ void afterDraw() {
     }
 }
 
+using ElementsN = void (*)(GLenum, GLsizei, GLenum, const void*, GLsizei);
+using ArraysN = void (*)(GLenum, GLint, GLsizei, GLsizei);
+ElementsN oElementsN{};
+ArraysN oArraysN{};
+
+void hElementsN(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei n) {
+    oElementsN(mode, count, type, indices, n);
+    ++gCalls[2];
+    if (n > 0) afterDraw();
+}
+void hArraysN(GLenum mode, GLint first, GLsizei count, GLsizei n) {
+    oArraysN(mode, first, count, n);
+    ++gCalls[3];
+    if (n > 0) afterDraw();
+}
 void hElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     oElements(mode, count, type, indices);
+    ++gCalls[0];
     afterDraw();
 }
 void hArrays(GLenum mode, GLint first, GLsizei count) {
     oArrays(mode, first, count);
+    ++gCalls[1];
     afterDraw();
 }
 EGLBoolean hSwap(EGLDisplay d, EGLSurface s) {
@@ -437,6 +461,38 @@ bool hook(const Lib& lib, const char* name, void* mine, void** original) {
     *original = *at;
     return writePointer(at, mine);
 }
+
+// The renderer (bgfx) keeps its own pointers for instanced draws. These offsets are for
+// Minecraft 1.26.71.1 (from IsoScreenshots); a pointer is only replaced if it really leads
+// into the graphics driver.
+bool hookPointer(const Lib& lib, uintptr_t offset, void* mine, void** original) {
+    bool writable = false;
+    struct Ctx { uintptr_t at; bool* ok; } ctx{lib.base + offset, &writable};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* data) {
+            auto& c = *static_cast<Ctx*>(data);
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& p = info->dlpi_phdr[i];
+                const uintptr_t a = info->dlpi_addr + p.p_vaddr;
+                if (p.p_type == PT_LOAD && (p.p_flags & PF_W) && c.at >= a && c.at + 8 <= a + p.p_memsz) *c.ok = true;
+            }
+            return 0;
+        },
+        &ctx);
+    if (!writable) return false;
+    void** at = reinterpret_cast<void**>(lib.base + offset);
+    Dl_info info{};
+    if (!*at || !dladdr(*at, &info) || !info.dli_fname) return false;
+    const std::string_view from = info.dli_fname;
+    if (from.find("GLES") == std::string_view::npos && from.find("libEGL") == std::string_view::npos &&
+        from.find("/vendor/") == std::string_view::npos) {
+        return false;
+    }
+    if (*at == mine) return true;
+    *original = *at;
+    return writePointer(at, mine);
+}
+bool gHookedN[2]{};
 
 std::future<void> gLoad;
 std::string gWorld;
@@ -460,6 +516,20 @@ bool setEnabled(bool on) {
 bool beginFrame(const std::string& worldDir, const std::string& packs, double x, double y, double z) {
     if (!gOn.load() || !gHooked || gBroken.load()) return false;
     const uint64_t frame = ++gFrame;
+    if ((!gHookedN[0] || !gHookedN[1]) && frame % 60 == 1) {
+        const Lib lib = findGame();
+        if (!gHookedN[0])
+            gHookedN[0] = hookPointer(lib, 0x14415a78, reinterpret_cast<void*>(&hElementsN), reinterpret_cast<void**>(&oElementsN));
+        if (!gHookedN[1])
+            gHookedN[1] = hookPointer(lib, 0x14415a80, reinterpret_cast<void*>(&hArraysN), reinterpret_cast<void**>(&oArraysN));
+    }
+    if (frame == 900) {
+        addLog("[tex] status: calls elements=" + std::to_string(gCalls[0].load()) + " arrays=" +
+               std::to_string(gCalls[1].load()) + " elementsInstanced=" + std::to_string(gCalls[2].load()) +
+               " arraysInstanced=" + std::to_string(gCalls[3].load()) + " instancedHooks=" +
+               std::to_string(gHookedN[0]) + std::to_string(gHookedN[1]) + " matPrograms=" +
+               std::to_string(gPrograms3d.load()) + " terrainPrograms=" + std::to_string(gTerrainPrograms.load()));
+    }
     gBuildCam[0] = x, gBuildCam[1] = y, gBuildCam[2] = z;
     const std::string key = worldDir + "|" + packs;
     if (key != gWorld || !gLoad.valid()) {
