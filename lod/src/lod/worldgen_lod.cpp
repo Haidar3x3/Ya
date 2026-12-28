@@ -846,6 +846,7 @@ inline TreeCrownSample sampleTreeCrown(
     float radius     = 2.3f;
     int   shape      = 0; // 0=rounded, 1=conical, 2=umbrella, 3=tall jungle
     Rgb   leafRgb{72, 114, 52};
+    bool  autumn     = false; // poplars: red, orange or yellow
 
     switch (biomeId) {
         case jungle:
@@ -883,13 +884,16 @@ inline TreeCrownSample sampleTreeCrown(
             densityPct = 44; maxH = 7; radius = 2.3f; shape = 1;
             leafRgb = (surfaceY >= 78) ? Rgb{202, 214, 212} : Rgb{62, 92, 70};
             break;
+        case dappled_forest:
+            densityPct = 52; maxH = 6; radius = 2.3f; shape = 0;
+            autumn = true; // colour is picked per tree below
+            break;
         case cherry_grove:
             densityPct = 38; maxH = 5; radius = 2.8f; shape = 2;
             leafRgb = {226, 168, 192};
             break;
         case birch_forest:
         case birch_forest_hills:
-        case dappled_forest:
         case tall_birch_forest:
         case tall_birch_hills:
             densityPct = 48; maxH = 5; radius = 2.4f; shape = 0;
@@ -978,6 +982,10 @@ inline TreeCrownSample sampleTreeCrown(
                 out.active = true;
                 // Crown top slightly brighter than outer rim so trees pop with crisp 3D volume.
                 const float crownShade = (normD2 < 0.35f) ? 1.05f : 0.90f;
+                if (autumn) {
+                    const uint32_t pick = (h >> 20) % 3u;
+                    leafRgb = pick == 0 ? Rgb{150, 52, 40} : pick == 1 ? Rgb{200, 112, 36} : Rgb{204, 168, 50};
+                }
                 out.canopyRgb = {
                     static_cast<uint8_t>(std::clamp(static_cast<int>(leafRgb.r * crownShade), 0, 255)),
                     static_cast<uint8_t>(std::clamp(static_cast<int>(leafRgb.g * crownShade), 0, 255)),

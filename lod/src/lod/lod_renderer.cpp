@@ -1077,21 +1077,44 @@ void LodRenderer::renderViaTessellator(
                     const float ramp = std::clamp(past, 0.0f, 1.0f);
                     yBias = std::min(yBias, -1.1f + ramp * (sliceBaseYBias + 1.1f));
                 }
+                // Inside the render distance, pull side faces back into the block so the
+                // real face in front of them always wins the depth test.
+                float insetX = 0.0f, insetZ = 0.0f;
+                const float horiz = std::sqrt(hx * hx + hz * hz);
+                if (!isWater && horiz < view.vanillaRenderDistance + 16.0f) {
+                    if (q.faceDir == 2)      insetZ =  0.3f;
+                    else if (q.faceDir == 3) insetZ = -0.3f;
+                    else if (q.faceDir == 4) insetX =  0.3f;
+                    else if (q.faceDir == 5) insetX = -0.3f;
+                }
+                // Overlap neighbouring quads very slightly so sky cannot show between them.
+                const float grow = std::clamp(0.02f + horiz * 0.0006f, 0.02f, 0.25f);
+                auto push = [grow](float v, float mid) {
+                    return v > mid + 0.001f ? v + grow : (v < mid - 0.001f ? v - grow : v);
+                };
+                const float midY = (q.pos[0].y + q.pos[2].y) * 0.5f;
+                float midX = q.center.x, midZ = q.center.z;
+                if (item.hasOverrideBounds && q.faceDir == 1) {
+                    midX = (item.ovMinX + item.ovMaxX) * 0.5f;
+                    midZ = (item.ovMinZ + item.ovMaxZ) * 0.5f;
+                }
                 auto emitVert = [&](float lx, float ly, float lz) {
                     fns.vertex(tessellator,
-                               item.relOrigin.x + lx,
-                               item.relOrigin.y + ly + yBias,
-                               item.relOrigin.z + lz);
+                               item.relOrigin.x + push(lx, midX) + insetX,
+                               item.relOrigin.y + push(ly, midY) + yBias,
+                               item.relOrigin.z + push(lz, midZ) + insetZ);
                 };
 
                 const float topLy = q.pos[0].y;
                 float texMul = doMicroTex ? q.texMul : 1.0f;
                 texMul *= static_cast<float>(config.lodBrightnessPercent) / 100.0f;
                 // Grass and leaf tints are far brighter than the real textures average out to.
-                if (!isWater && q.g > q.r * 1.1f && q.g > q.b * 1.2f) texMul *= 0.74f;
+                const bool leafyGreen = !isWater && q.g > q.r * 1.1f && q.g > q.b * 1.2f;
+                if (leafyGreen) texMul *= 0.74f;
 
                 float cr = 0.0f, cg = 0.0f, cb = 0.0f;
-                applyVibranceAndFog(q.r, q.g, q.b, fogT, texMul, cr, cg, cb);
+                applyVibranceAndFog(q.r, leafyGreen ? q.g * 0.89f : q.g, leafyGreen ? q.b * 1.08f : q.b,
+                                    fogT, texMul, cr, cg, cb);
 
                 ensureOpen();
                 fns.color(tessellator, cr, cg, cb, ca);

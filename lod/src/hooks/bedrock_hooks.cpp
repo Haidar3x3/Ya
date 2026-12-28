@@ -190,6 +190,16 @@ static ClassifiedBlock classifyBuiltin(const std::string& fullName) noexcept {
     if (name.find("azalea_leaves") != std::string_view::npos) {
         return {98, 140, 62, BlockMaterialClass::Foliage, kDataFlagFoliage};
     }
+    // Poplar leaves have their own autumn colours and are not biome tinted.
+    if (name == "red_poplar_leaves") {
+        return {150, 52, 40, BlockMaterialClass::Foliage, kDataFlagFoliage};
+    }
+    if (name == "orange_poplar_leaves") {
+        return {200, 112, 36, BlockMaterialClass::Foliage, kDataFlagFoliage};
+    }
+    if (name == "yellow_poplar_leaves") {
+        return {204, 168, 50, BlockMaterialClass::Foliage, kDataFlagFoliage};
+    }
     if (name.find("leaves") != std::string_view::npos) {
         return {82, 138, 52, BlockMaterialClass::Foliage,
                 static_cast<uint8_t>(kDataFlagFoliage | kDataFlagNeedsBiomeTint)};
@@ -1291,7 +1301,7 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         // What the game really draws can be much smaller than what it has loaded.
         const int userR = gHideRadiusChunks.load(std::memory_order_relaxed);  // 0 = automatic
         const int viewR = gGameViewChunks.load(std::memory_order_relaxed);
-        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 2 : fogR);
+        const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 1 : fogR);
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
         drawnGrid.reset(freshGrid.centerChunkX, freshGrid.centerChunkZ);
@@ -1763,7 +1773,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.10 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.11 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
