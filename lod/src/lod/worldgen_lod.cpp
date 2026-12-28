@@ -1,3 +1,4 @@
+#include "bedrock_lod/pack_colors.hpp"
 #include "bedrock_lod/worldgen_lod.hpp"
 
 #include <algorithm>
@@ -461,6 +462,10 @@ static std::string openWorldDir() {
         if (db != std::string::npos) return target.substr(0, db);
     }
     return {};
+}
+
+std::string openMinecraftWorldDir() {
+    return openWorldDir();
 }
 
 std::vector<std::string> candidateMinecraftWorldsDirs(const std::string& modConfigDir,
@@ -1121,6 +1126,8 @@ void WorldGenLod::tintCapturedSection(LodSectionData& realSection) const noexcep
                 ng = static_cast<uint8_t>(std::clamp(static_cast<int>(ng * hMul), 0, 255));
                 nb = static_cast<uint8_t>(std::clamp(static_cast<int>(nb * hMul), 0, 255));
 
+                if (!sp.isWater()) pack::scaleTinted((fl & kDataFlagFoliage) != 0, nr, ng, nb);
+
                 const uint8_t cleanFlags = static_cast<uint8_t>(fl & ~kDataFlagNeedsBiomeTint);
                 sp = FullDataPoint::make(nr, ng, nb, sp.minY(), sp.height(),
                                          sp.material(), sp.blockLight(), sp.skyLight(), cleanFlags);
@@ -1366,6 +1373,7 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
     }
 
     section.recomputeBounds();
+    pack::recolorGenerated(section);
     return section;
 }
 

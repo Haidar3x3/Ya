@@ -68,6 +68,9 @@ private:
     double                        mLastWorldUpdateMs{0.0};
     double                        mLastDiagDumpMs{0.0};
     double                        mLastSeedCheckMs{0.0};
+    double                        mLastPackCheckMs{0.0};
+    std::string                   mPackSignature;
+    std::string                   mPackWorldDir;
     Vec3d                         mLastPlayerPos{};
     int                           mCurrentDimensionId{0};
     bool                          mHasPlayerPos{false};

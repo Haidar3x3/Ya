@@ -1,3 +1,6 @@
+#include <fstream>
+#include <algorithm>
+#include "bedrock_lod/pack_colors.hpp"
 #include "bedrock_lod/save_reader.hpp"
 #include "bedrock_lod/mod.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
@@ -314,7 +317,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.8 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.9 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -591,7 +594,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.8 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.9 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
@@ -886,6 +889,36 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
         ? static_cast<float>(now - mLastFrameTimestampMs)
         : mConfig.targetFrameMs;
     mLastFrameTimestampMs = now;
+
+    // Follow the active resource packs so LOD colours match the textures in use.
+    if (now - mLastPackCheckMs >= 5000.0) {
+        mLastPackCheckMs = now;
+        const std::string worldDir = openMinecraftWorldDir();
+        if (!worldDir.empty()) {
+            const std::string sig = pack::signature(worldDir);
+            if (sig != mPackSignature || worldDir != mPackWorldDir) {
+                mPackSignature = sig;
+                mPackWorldDir = worldDir;
+                const int textures = pack::load(worldDir);
+                BedrockHooks::instance().appendDiagLog(
+                    "[pack] active packs=" + std::to_string(std::count(sig.begin(), sig.end(), ';')) +
+                    " block textures read=" + std::to_string(textures));
+
+                // Saved LOD stores colours, so drop it when the packs differ from last time.
+                const std::string sigFile = mDataDir + "/pack_signature.txt";
+                std::string previous;
+                if (std::ifstream in{sigFile}) std::getline(in, previous);
+                if (previous != sig) {
+                    std::ofstream(sigFile, std::ios::trunc) << sig;
+                    BedrockHooks::resetCapturedHistory();
+                    std::error_code ec;
+                    std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
+                    mManager->resetGeneratedSections();
+                    BedrockHooks::instance().appendDiagLog("[pack] packs changed: cleared saved LOD");
+                }
+            }
+        }
+    }
 
     // Periodically re-check level.dat seed in auto mode (handles switching worlds in one session).
     if (mConfig.enableDistantWorldGen &&

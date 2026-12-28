@@ -26,6 +26,9 @@ bool parseBedrockLevelDat(const uint8_t* data, size_t size, BedrockLevelDatInfo&
 bool readBedrockLevelDatFile(const std::string& filePath, BedrockLevelDatInfo& out);
 
 /// Builds the list of candidate Android / LeviLauncher `minecraftWorlds` directories.
+/// Folder of the world the game has open right now ("" if none).
+std::string openMinecraftWorldDir();
+
 std::vector<std::string> candidateMinecraftWorldsDirs(const std::string& modConfigDir,
                                                       const std::string& modDataDir);
 

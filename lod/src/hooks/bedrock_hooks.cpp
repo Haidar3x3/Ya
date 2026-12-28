@@ -1,3 +1,4 @@
+#include "bedrock_lod/pack_colors.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/platform_android.hpp"
 
@@ -108,7 +109,7 @@ bool classifyChunkTerrainProbe(const ChunkTerrainProbeSample& sample, bool point
     return false;
 }
 
-ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
+static ClassifiedBlock classifyBuiltin(const std::string& fullName) noexcept {
     std::string_view name = fullName;
     if (name.rfind("minecraft:", 0) == 0) {
         name.remove_prefix(10);
@@ -358,6 +359,14 @@ ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
         return {208, 122, 48, BlockMaterialClass::OpaqueSolid, 0};
     }
     return {126, 128, 126, BlockMaterialClass::OpaqueSolid, kDataFlagUnknownBlock};
+}
+
+ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
+    ClassifiedBlock cls = classifyBuiltin(fullName);
+    if ((cls.flags & kDataFlagUnknownBlock) == 0) {
+        pack::overrideBlock(fullName, cls.r, cls.g, cls.b, cls.material, cls.flags);
+    }
+    return cls;
 }
 
 namespace {
@@ -1754,7 +1763,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.8 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.9 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

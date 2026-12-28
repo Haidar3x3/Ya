@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.7.8 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.7.9 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -36,6 +36,7 @@ set(LOD_CORE_SOURCES
     src/lod/lod_manager.cpp
     src/lod/lod_renderer.cpp
     src/lod/save_reader.cpp
+    src/lod/pack_colors.cpp
     src/hooks/bedrock_hooks.cpp
     src/mod.cpp
 )
@@ -78,6 +79,7 @@ if(ANDROID)
     target_include_directories(${MOD_LIBRARY_NAME}
         PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     )
 
     if(BEDROCK_LOD_USE_PRELOADER)
@@ -151,6 +153,7 @@ else()
     # Host standalone library + unit tests & benchmark executable
     add_library(bedrock_lod_core STATIC ${LOD_CORE_SOURCES})
     target_include_directories(bedrock_lod_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_include_directories(bedrock_lod_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
     target_compile_options(bedrock_lod_core PRIVATE -O2 -Wall -Wextra)
 
     find_package(Threads REQUIRED)
