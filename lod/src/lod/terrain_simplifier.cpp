@@ -71,12 +71,17 @@ inline PackedLodVertex makeVert(
     };
 }
 
+inline int cubeTop(int y, int cube) noexcept {
+    return (y >= 0 ? (y + cube - 1) / cube : y / cube) * cube;
+}
+
 inline int neighborSurfaceY(
     const std::array<TopCell, kSectionCells * kSectionCells>& grid,
     const NeighborSections& neighbors,
     int x, int z,
     bool waterMode,
-    bool& outHasNeighbor)
+    bool& outHasNeighbor,
+    int cube)
 {
     if (x >= 0 && x < kSectionCells && z >= 0 && z < kSectionCells) {
         const auto& c = grid[x * kSectionCells + z];
@@ -84,37 +89,49 @@ inline int neighborSurfaceY(
         return c.valid ? c.maxY : kMinWorldY;
     }
 
+    // Dry land sits on the cube grid; a column with water above it keeps its real height.
+    auto dry = [cube](int top, int waterTop) noexcept {
+        return (cube > 1 && waterTop <= top) ? cubeTop(top, cube) : top;
+    };
     const LodSectionData* ns = nullptr;
     int nx = x, nz = z;
     if (z < 0) {
         if (!neighbors.north && neighbors.hasGenNorth) {
             const int16_t y = waterMode ? neighbors.genNorthWaterY[x] : neighbors.genNorthY[x];
+            const int16_t waterY = neighbors.genNorthWaterY[x];
             outHasNeighbor = (y > kMinWorldY);
-            return outHasNeighbor ? static_cast<int>(y) : kMinWorldY;
+            if (!outHasNeighbor) return kMinWorldY;
+            return waterMode ? static_cast<int>(y) : dry(y, waterY);
         }
         ns = neighbors.north;
         nz = kSectionCells - 1;
     } else if (z >= kSectionCells) {
         if (!neighbors.south && neighbors.hasGenSouth) {
             const int16_t y = waterMode ? neighbors.genSouthWaterY[x] : neighbors.genSouthY[x];
+            const int16_t waterY = neighbors.genSouthWaterY[x];
             outHasNeighbor = (y > kMinWorldY);
-            return outHasNeighbor ? static_cast<int>(y) : kMinWorldY;
+            if (!outHasNeighbor) return kMinWorldY;
+            return waterMode ? static_cast<int>(y) : dry(y, waterY);
         }
         ns = neighbors.south;
         nz = 0;
     } else if (x < 0) {
         if (!neighbors.west && neighbors.hasGenWest) {
             const int16_t y = waterMode ? neighbors.genWestWaterY[z] : neighbors.genWestY[z];
+            const int16_t waterY = neighbors.genWestWaterY[z];
             outHasNeighbor = (y > kMinWorldY);
-            return outHasNeighbor ? static_cast<int>(y) : kMinWorldY;
+            if (!outHasNeighbor) return kMinWorldY;
+            return waterMode ? static_cast<int>(y) : dry(y, waterY);
         }
         ns = neighbors.west;
         nx = kSectionCells - 1;
     } else {
         if (!neighbors.east && neighbors.hasGenEast) {
             const int16_t y = waterMode ? neighbors.genEastWaterY[z] : neighbors.genEastY[z];
+            const int16_t waterY = neighbors.genEastWaterY[z];
             outHasNeighbor = (y > kMinWorldY);
-            return outHasNeighbor ? static_cast<int>(y) : kMinWorldY;
+            if (!outHasNeighbor) return kMinWorldY;
+            return waterMode ? static_cast<int>(y) : dry(y, waterY);
         }
         ns = neighbors.east;
         nx = 0;
@@ -132,7 +149,9 @@ inline int neighborSurfaceY(
         return kMinWorldY;
     }
     outHasNeighbor = true;
-    return pt->maxY();
+    if (waterMode) return pt->maxY();
+    const FullDataPoint* water = col.topWater();
+    return dry(pt->maxY(), water ? water->maxY() : kMinWorldY);
 }
 
 void buildLayer(
@@ -344,7 +363,7 @@ void buildLayer(
         }
 
         bool hasN = false;
-        const int nY = neighborSurfaceY(grid, neighbors, nx, nz, isWater, hasN);
+        const int nY = neighborSurfaceY(grid, neighbors, nx, nz, isWater, hasN, step);
         const int yTop = cell.maxY;
         int yBot = nY;
         bool isSkirt = false;
@@ -625,8 +644,7 @@ LodSectionMesh TerrainSimplifier::buildMesh(
         for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
             auto& cell = opaqueGrid[i];
             if (!cell.valid || waterGrid[i].valid) continue;
-            const int up = cell.maxY >= 0 ? (cell.maxY + cube - 1) / cube : cell.maxY / cube;
-            cell.maxY = static_cast<int16_t>(up * cube);
+            cell.maxY = static_cast<int16_t>(cubeTop(cell.maxY, cube));
         }
     }
 
@@ -647,10 +665,10 @@ LodSectionMesh TerrainSimplifier::buildMesh(
             cell.ao = static_cast<uint8_t>((rawAo / aoBucket) * aoBucket);
 
             bool hasL = false, hasR = false, hasU = false, hasD = false;
-            const int hL = neighborSurfaceY(opaqueGrid, neighbors, x - 1, z, false, hasL);
-            const int hR = neighborSurfaceY(opaqueGrid, neighbors, x + 1, z, false, hasR);
-            const int hU = neighborSurfaceY(opaqueGrid, neighbors, x, z - 1, false, hasU);
-            const int hD = neighborSurfaceY(opaqueGrid, neighbors, x, z + 1, false, hasD);
+            const int hL = neighborSurfaceY(opaqueGrid, neighbors, x - 1, z, false, hasL, hillStep);
+            const int hR = neighborSurfaceY(opaqueGrid, neighbors, x + 1, z, false, hasR, hillStep);
+            const int hU = neighborSurfaceY(opaqueGrid, neighbors, x, z - 1, false, hasU, hillStep);
+            const int hD = neighborSurfaceY(opaqueGrid, neighbors, x, z + 1, false, hasD, hillStep);
             const int lVal = hasL ? hL : cell.maxY;
             const int rVal = hasR ? hR : cell.maxY;
             const int uVal = hasU ? hU : cell.maxY;
