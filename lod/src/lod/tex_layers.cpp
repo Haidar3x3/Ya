@@ -17,8 +17,20 @@ namespace fs = std::filesystem;
 uint32_t le16(const uint8_t* p) { return p[0] | (p[1] << 8); }
 uint32_t le32(const uint8_t* p) { return le16(p) | (le16(p + 2) << 16); }
 
-std::vector<std::string> findApks(const std::string& launcherFiles) {
-    std::set<std::string> out;
+bool readImageFile(const fs::path& file, pack::Image& img) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return pack::decodeImage(bytes.data(), bytes.size(), img);
+}
+
+struct GameFiles {
+    std::vector<std::string> apks;
+    std::vector<std::string> folders;  // unpacked .../resource_packs/vanilla/textures/blocks
+};
+
+GameFiles findGameFiles(const std::string& launcherFiles) {
+    std::set<std::string> apks, folders;
     std::ifstream maps("/proc/self/maps");
     for (std::string line; std::getline(maps, line);) {
         const size_t at = line.find('/');
@@ -26,27 +38,46 @@ std::vector<std::string> findApks(const std::string& launcherFiles) {
             std::string path = line.substr(at);
             const size_t bang = path.find('!');
             if (bang != std::string::npos) path.resize(bang);
-            if (path.rfind("/system", 0) != 0 && path.rfind("/apex", 0) != 0) out.insert(path);
+            if (path.rfind("/system", 0) != 0 && path.rfind("/apex", 0) != 0) apks.insert(path);
         }
     }
-    if (!launcherFiles.empty()) {
+    const std::string roots[] = {launcherFiles,
+                                 "/data/data/org.levimc.launcher",
+                                 "/storage/emulated/0/Android/media/org.levimc.launcher",
+                                 "/storage/emulated/0/Android/data/org.levimc.launcher"};
+    int budget = 150000;  // entries looked at, so a huge folder cannot stall the search
+    for (const auto& root : roots) {
+        if (root.empty()) continue;
         std::error_code ec;
-        for (fs::recursive_directory_iterator it(launcherFiles, fs::directory_options::skip_permission_denied, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            if (it.depth() >= 4) it.disable_recursion_pending();
-            if (it->path().filename().string().find(".apk") != std::string::npos && it->is_regular_file(ec)) {
-                out.insert(it->path().string());
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end && budget > 0; it.increment(ec), --budget) {
+            const std::string name = it->path().filename().string();
+            std::error_code typeEc;
+            if (it->is_directory(typeEc)) {
+                if (name == "minecraftWorlds" || it.depth() >= 9) it.disable_recursion_pending();
+                const std::string path = it->path().string();
+                const std::string tail = "resource_packs/vanilla/textures/blocks";
+                if (path.size() >= tail.size() && path.compare(path.size() - tail.size(), tail.size(), tail) == 0) {
+                    folders.insert(path);
+                }
+            } else if (name.find(".apk") != std::string::npos) {
+                apks.insert(it->path().string());
             }
         }
     }
-    return {out.begin(), out.end()};
+    return {{apks.begin(), apks.end()}, {folders.begin(), folders.end()}};
 }
 
-bool readImageFile(const fs::path& file, pack::Image& img) {
-    std::ifstream in(file, std::ios::binary);
-    if (!in) return false;
-    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return pack::decodeImage(bytes.data(), bytes.size(), img);
+// First file called name.png / name.tga anywhere below dir.
+bool findBelow(const fs::path& dir, const std::string& name, pack::Image& img) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto ext = it->path().extension();
+        if ((ext == ".png" || ext == ".tga") && it->path().stem() == name && readImageFile(it->path(), img)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Shrinks / grows the first frame to kSize and turns it into detail around 0.5.
@@ -131,7 +162,9 @@ bool readZipEntry(const std::string& zip, const std::string& name, std::vector<u
         const uint32_t nameLen = le16(&dir[p + 28]), extra = le16(&dir[p + 30]), comment = le16(&dir[p + 32]);
         const uint32_t local = le32(&dir[p + 42]);
         if (p + 46 + nameLen > dir.size()) return false;
-        if (nameLen == name.size() && std::memcmp(&dir[p + 46], name.data(), nameLen) == 0) {
+        if (nameLen >= name.size() &&
+            std::memcmp(&dir[p + 46 + nameLen - name.size()], name.data(), name.size()) == 0 &&
+            (nameLen == name.size() || dir[p + 46 + nameLen - name.size() - 1] == '/')) {
             if (size > (16u << 20) || packed > (16u << 20)) return false;
             uint8_t head[30];
             in.seekg(local);
@@ -170,43 +203,54 @@ std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string&
 
     static const char* const kNames[kLayers] = {"", "grass_top", "dirt", "stone", "sand", "snow", "leaves_oak", "log_oak"};
     const auto packs = pack::activePackDirs(worldDir);
-    const auto apks = findApks(launcherFiles);
+    const GameFiles game = findGameFiles(launcherFiles);
     int fromPack = 0, fromGame = 0, made = 0;
+    bool done[kLayers]{};
+    auto finish = [&](int layer, const pack::Image& img, int& counter) {
+        putLayer(img, out.data() + kBytes * static_cast<size_t>(layer));
+        done[layer] = true;
+        ++counter;
+    };
     for (int layer = 1; layer < kLayers; ++layer) {
-        const std::string name = kNames[layer];
-        uint8_t* dst = out.data() + kBytes * static_cast<size_t>(layer);
         pack::Image img;
-        bool found = false;
         for (const auto& dir : packs) {
-            for (const char* ext : {".png", ".tga"}) {
-                if (!found && readImageFile(fs::path(dir) / "textures" / "blocks" / (name + ext), img)) {
-                    found = true;
-                    ++fromPack;
-                }
+            if (findBelow(fs::path(dir) / "textures" / "blocks", kNames[layer], img)) {
+                finish(layer, img, fromPack);
+                break;
             }
-            if (found) break;
         }
-        for (const auto& apk : apks) {
-            if (found) break;
+        for (const auto& folder : game.folders) {
+            if (done[layer]) break;
+            if (findBelow(folder, kNames[layer], img)) finish(layer, img, fromGame);
+        }
+    }
+    // One APK at a time, so each file list is read only once.
+    for (const auto& apk : game.apks) {
+        for (int layer = 1; layer < kLayers; ++layer) {
+            if (done[layer]) continue;
             for (const char* ext : {".png", ".tga"}) {
                 std::vector<uint8_t> bytes;
-                if (readZipEntry(apk, "assets/resource_packs/vanilla/textures/blocks/" + name + ext, bytes) &&
+                pack::Image img;
+                if (readZipEntry(apk, std::string("resource_packs/vanilla/textures/blocks/") + kNames[layer] + ext, bytes) &&
                     pack::decodeImage(bytes.data(), bytes.size(), img)) {
-                    found = true;
-                    ++fromGame;
+                    finish(layer, img, fromGame);
                     break;
                 }
             }
         }
-        if (found) putLayer(img, dst);
-        else {
-            noiseLayer(layer, dst);
+    }
+    for (int layer = 1; layer < kLayers; ++layer) {
+        if (!done[layer]) {
+            noiseLayer(layer, out.data() + kBytes * static_cast<size_t>(layer));
             ++made;
         }
     }
     report = "textures: " + std::to_string(fromPack) + " from packs, " + std::to_string(fromGame) +
-             " from the game, " + std::to_string(made) + " plain noise (APKs looked at: " +
-             std::to_string(apks.size()) + ")";
+             " from the game, " + std::to_string(made) + " plain noise (APKs: " + std::to_string(game.apks.size()) +
+             ", unpacked folders: " + std::to_string(game.folders.size()) + ")";
+    if (made > 0) {
+        for (size_t i = 0; i < game.apks.size() && i < 8; ++i) report += "\n[tex] apk " + game.apks[i];
+    }
     return out;
 }
 

@@ -558,6 +558,7 @@ std::atomic<int>      gCaptureBudgetPerTick{6};
 std::atomic<int>      gLodMaxDistBlocks{640};
 std::atomic<int>      gHideRadiusChunks{5};
 std::atomic<int>      gGameViewChunks{0};  // render distance from options.txt, 0 = unknown
+std::atomic<int>      gDeviceViewChunks{0}; // radius of the area the game actually has loaded
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
 std::atomic<float>    gLastVanillaFogEnd{128.0f};
@@ -1300,7 +1301,12 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
         const int fogR = fogEnd > 48.0f ? static_cast<int>(fogEnd / 16.0f) - 2 : LoadedChunkGrid::kRadius;
         // What the game really draws can be much smaller than what it has loaded.
         const int userR = gHideRadiusChunks.load(std::memory_order_relaxed);  // 0 = automatic
-        const int viewR = gGameViewChunks.load(std::memory_order_relaxed);
+        // The setting can be far above what the phone loads (80 chunks, say), so also estimate the
+        // radius from how many chunks are really there.
+        int viewR = gGameViewChunks.load(std::memory_order_relaxed);
+        const int loadedRadius = std::max(4, static_cast<int>(std::sqrt(static_cast<float>(fresh.size()) / 3.14159f)));
+        gDeviceViewChunks.store(loadedRadius, std::memory_order_relaxed);
+        if (viewR > 0) viewR = std::min(viewR, loadedRadius);
         const int drawnR = userR > 0 ? userR : (viewR > 0 ? viewR - 2 : fogR);
         std::unordered_set<ChunkKey, ChunkKeyHash> drawn;
         LoadedChunkGrid drawnGrid;
@@ -1530,7 +1536,10 @@ void hook_renderLevel(void* levelRenderer, void* screenContext, void* view) {
     const float fogB = std::clamp(*reinterpret_cast<const float*>(lrpBytes + Offsets::LRP_FogColorBlue),  0.0f, 1.0f);
     const float loadedR = gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed);
     const float vanillaFogEnd = std::clamp(std::max(loadedR, gLastVanillaFogEnd.load(std::memory_order_relaxed)), 64.0f, 1024.0f);
-    const int viewChunks = gGameViewChunks.load(std::memory_order_relaxed);
+    int viewChunks = gGameViewChunks.load(std::memory_order_relaxed);
+    if (const int loaded = gDeviceViewChunks.load(std::memory_order_relaxed); viewChunks > 0 && loaded > 0) {
+        viewChunks = std::min(viewChunks, loaded);
+    }
     const float lodMax = static_cast<float>(gLodMaxDistBlocks.load(std::memory_order_relaxed));
 
     WorldRenderContext ctx;
@@ -1775,7 +1784,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.8.1 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.8.2 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
