@@ -79,6 +79,8 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
         return n;
     };
 
+    b.node(makeNode("lodBrightnessPercent", "general", "LOD Brightness (%)", "Match LOD colour to real terrain.",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodBrightnessPercent), "50", "130", "1"));
     b.node(makeNode("hideRadiusChunks", "general", "Hide LOD Within (0 = auto)", "0 = follow your render distance.",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.hideRadiusChunks), "0", "28", "1"));
     b.node(makeNode("applyRecommendedPreset", "general", "Apply Recommended Preset", "Sets balanced v2.7.0 defaults (512m, 40k quads, verify solid + fill blank).",
@@ -312,7 +314,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.7 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.8 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -469,7 +471,9 @@ void BedrockLodMod::registerModMenu() {
         } else if (key != "clearLodCache") {
             rememberUserSetting(key, value);
         }
-        if (key == "hideRadiusChunks") {
+        if (key == "lodBrightnessPercent") {
+            mConfig.lodBrightnessPercent = std::clamp(std::atoi(std::string(value).c_str()), 50, 130);
+        } else if (key == "hideRadiusChunks") {
             mConfig.hideRadiusChunks = std::clamp(std::atoi(std::string(value).c_str()), 0, 28);
         } else if (key == "lodRenderDistanceBlocks") {
             mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 4096);
@@ -587,10 +591,12 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.7 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.8 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
+        .config("lodBrightnessPercent", "LOD Brightness (%)", ConfigType::SliderInt,
+                std::to_string(mConfig.lodBrightnessPercent), "50", "130")
         .config("hideRadiusChunks", "Hide LOD Within (0 = auto)", ConfigType::SliderInt,
                 std::to_string(mConfig.hideRadiusChunks), "0", "28")
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
@@ -661,6 +667,8 @@ void BedrockLodMod::registerModMenu() {
                .defaultEnabled(mConfig.enabled)
                .hideInHudEditor(true)
                .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
+               .config("lodBrightnessPercent", "LOD Brightness (%)", ConfigType::SliderInt,
+                       std::to_string(mConfig.lodBrightnessPercent), "50", "130")
                .config("hideRadiusChunks", "Hide LOD Within (0 = auto)", ConfigType::SliderInt,
                        std::to_string(mConfig.hideRadiusChunks), "0", "28")
                .config("lodRenderDistanceBlocks", "Max LOD Distance", ConfigType::SliderInt,

@@ -2582,7 +2582,7 @@ void testV260FixesAndPreset() {
           cfg.lod3MaxDistance == 512 &&
           cfg.maxQuadsPerFrame == 40000 &&
           cfg.maxUploadsPerFrame == 10 &&
-          std::fabs(cfg.colorVibrance - 1.12f) < 1e-4f &&
+          std::fabs(cfg.colorVibrance - 1.00f) < 1e-4f &&
           std::fabs(cfg.lodDepthBias - 0.06f) < 1e-4f &&
           std::fabs(cfg.fadeStartRatio - 0.90f) < 1e-4f &&
           cfg.strictChunkSolidCheck &&

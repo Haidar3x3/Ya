@@ -1067,7 +1067,13 @@ void LodRenderer::renderViaTessellator(
                     ? std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f)
                     : 0.0f;
                 const float ca = 1.0f;
-                const float yBias = item.isLoadedOverlay ? overlayYBias : sliceBaseYBias;
+                float yBias = item.isLoadedOverlay ? overlayYBias : sliceBaseYBias;
+                // Inside the game's render distance, sink LOD a full block so it cannot poke through.
+                const float hx = item.relOrigin.x + q.center.x;
+                const float hz = item.relOrigin.z + q.center.z;
+                if (!isWater && hx * hx + hz * hz < view.vanillaRenderDistance * view.vanillaRenderDistance) {
+                    yBias = std::min(yBias, -1.1f);
+                }
                 auto emitVert = [&](float lx, float ly, float lz) {
                     fns.vertex(tessellator,
                                item.relOrigin.x + lx,
@@ -1076,7 +1082,10 @@ void LodRenderer::renderViaTessellator(
                 };
 
                 const float topLy = q.pos[0].y;
-                const float texMul = doMicroTex ? q.texMul : 1.0f;
+                float texMul = doMicroTex ? q.texMul : 1.0f;
+                texMul *= static_cast<float>(config.lodBrightnessPercent) / 100.0f;
+                // Grass and leaf tints are far brighter than the real textures average out to.
+                if (!isWater && q.g > q.r * 1.1f && q.g > q.b * 1.2f) texMul *= 0.74f;
 
                 float cr = 0.0f, cg = 0.0f, cb = 0.0f;
                 applyVibranceAndFog(q.r, q.g, q.b, fogT, texMul, cr, cg, cb);

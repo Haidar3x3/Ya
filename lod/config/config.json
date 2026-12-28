@@ -16,7 +16,7 @@
   "enableFogHandover": true,
   "enableDitherTransition": true,
   "enableMicroTexture": true,
-  "colorVibrance": 1.08,
+  "colorVibrance": 1.0,
   "fadeStartRatio": 0.88,
   "fadeEndRatio": 1.02,
   "lodDepthBias": 0.09,
