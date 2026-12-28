@@ -1081,14 +1081,16 @@ void LodRenderer::renderViaTessellator(
                 // real face in front of them always wins the depth test.
                 float insetX = 0.0f, insetZ = 0.0f;
                 const float horiz = std::sqrt(hx * hx + hz * hz);
-                if (!isWater && horiz < view.vanillaRenderDistance + 16.0f) {
-                    if (q.faceDir == 2)      insetZ =  0.3f;
-                    else if (q.faceDir == 3) insetZ = -0.3f;
-                    else if (q.faceDir == 4) insetX =  0.3f;
-                    else if (q.faceDir == 5) insetX = -0.3f;
-                }
                 // Overlap neighbouring quads very slightly so sky cannot show between them.
                 const float grow = std::clamp(0.02f + horiz * 0.0006f, 0.02f, 0.25f);
+                // The inset must stay smaller than the overlap, or a slit opens at the foot of walls.
+                if (!isWater && horiz < view.vanillaRenderDistance + 16.0f) {
+                    const float in = grow * 0.8f;
+                    if (q.faceDir == 2)      insetZ =  in;
+                    else if (q.faceDir == 3) insetZ = -in;
+                    else if (q.faceDir == 4) insetX =  in;
+                    else if (q.faceDir == 5) insetX = -in;
+                }
                 auto push = [grow](float v, float mid) {
                     return v > mid + 0.001f ? v + grow : (v < mid - 0.001f ? v - grow : v);
                 };

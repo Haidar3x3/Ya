@@ -318,7 +318,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.11 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.12 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -595,7 +595,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.11 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.12 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
@@ -902,7 +902,7 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
             std::string previous;
             if (std::ifstream in{sigFile}) std::getline(in, previous);
             // The prefix changes when the built-in colours do, so old saved LOD is rebuilt.
-            const std::string stamp = "colours2|" + mPackSignature;
+            const std::string stamp = "colours3|" + mPackSignature;
             if (previous != stamp) {
                 std::ofstream(sigFile, std::ios::trunc) << stamp;
                 std::error_code ec;
@@ -985,6 +985,9 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
 
     const bool hasGrid = BedrockHooks::copyLoadedChunkGrid(mLoadedGrid);
     RuntimeStats stats{};
+    // The LOD is built from Overworld terrain, so draw nothing in the End or the Nether.
+    if (mCurrentDimensionId != 0 || BedrockHooks::currentDimensionId() != 0) return;
+
     mRenderer->renderViaTessellator(
         ctx.view,
         mConfig,

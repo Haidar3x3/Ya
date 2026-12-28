@@ -1440,7 +1440,7 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
     }
 
     // Poll current Bedrock dimension (0=Overworld, 1=Nether, 2=End) every ~1s.
-    if (gGetDimensionId && (tick % 24 == 0)) {
+    if (gGetDimensionId) { // every refresh, so no End / Nether chunk is saved as Overworld
         const int dim = gGetDimensionId(region);
         if (dim >= 0 && dim <= 2) {
             const int prev = gCurrentDimensionId.exchange(dim, std::memory_order_relaxed);
@@ -1463,6 +1463,8 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
     bool didStructureScanThisTick = false;
     std::lock_guard<std::mutex> lock(gCaptureMutex);
     const int maxR = std::clamp(static_cast<int>(gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed) / 16.0f) + 1, 8, LoadedChunkGrid::kRadius);
+    // LOD is Overworld only: never save End or Nether chunks into it.
+    if (gCurrentDimensionId.load(std::memory_order_relaxed) != 0) return;
     // Scan NEAREST-FIRST (r = 0 -> maxR) so chunks closest to the player capture full 1x1 detail immediately!
     for (int r = 0; r <= maxR && scanned < budget; ++r) {
         for (int dx = -r; dx <= r && scanned < budget; ++dx) {
@@ -1773,7 +1775,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.7.11 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.7.12 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
