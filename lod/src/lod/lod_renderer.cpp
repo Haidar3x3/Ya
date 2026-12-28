@@ -1071,8 +1071,11 @@ void LodRenderer::renderViaTessellator(
                 // Inside the game's render distance, sink LOD a full block so it cannot poke through.
                 const float hx = item.relOrigin.x + q.center.x;
                 const float hz = item.relOrigin.z + q.center.z;
-                if (!isWater && hx * hx + hz * hz < view.vanillaRenderDistance * view.vanillaRenderDistance) {
-                    yBias = std::min(yBias, -1.1f);
+                if (!isWater) {
+                    // Ease back to the true height over 64 blocks, so there is no step to see.
+                    const float past = (std::sqrt(hx * hx + hz * hz) - view.vanillaRenderDistance) / 64.0f;
+                    const float ramp = std::clamp(past, 0.0f, 1.0f);
+                    yBias = std::min(yBias, -1.1f + ramp * (sliceBaseYBias + 1.1f));
                 }
                 auto emitVert = [&](float lx, float ly, float lz) {
                     fns.vertex(tessellator,
