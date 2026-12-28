@@ -15,7 +15,6 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -47,11 +46,16 @@ std::string readText(const fs::path& p) {
     return ss.str();
 }
 
+// Finds every "key": "<36 character uuid>" without std::regex.
 std::vector<std::string> matches(const std::string& text, const char* key) {
-    const std::regex re(std::string("\"") + key + "\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"");
+    const std::string quoted = std::string("\"") + key + "\"";
     std::vector<std::string> out;
-    for (std::sregex_iterator it(text.begin(), text.end(), re), end; it != end; ++it) {
-        std::string id = (*it)[1].str();
+    for (size_t at = text.find(quoted); at != std::string::npos; at = text.find(quoted, at + 1)) {
+        size_t i = text.find_first_not_of(" \t\r\n", at + quoted.size());
+        if (i == std::string::npos || text[i] != ':') continue;
+        i = text.find_first_not_of(" \t\r\n", i + 1);
+        if (i == std::string::npos || text[i] != '"' || i + 37 >= text.size() || text[i + 37] != '"') continue;
+        std::string id = text.substr(i + 1, 36);
         std::transform(id.begin(), id.end(), id.begin(), [](unsigned char c) { return std::tolower(c); });
         out.push_back(std::move(id));
     }
@@ -173,14 +177,17 @@ float tintFactor(const Textures& t, bool foliage) noexcept {
 
 } // namespace
 
-std::string signature(const std::string& worldDir) {
+std::string signature(const std::string& worldDir) try {
     if (worldDir.empty()) return {};
     std::string sig;
     for (const auto& id : activeIds(worldDir)) sig += id + ";";
     return sig;
 }
+catch (...) {
+    return {};
+}
 
-int load(const std::string& worldDir) {
+int load(const std::string& worldDir) try {
     auto textures = std::make_shared<Textures>();
     if (!worldDir.empty()) {
         for (const auto& id : activeIds(worldDir)) {
@@ -205,6 +212,9 @@ int load(const std::string& worldDir) {
     }
     gActive.store(count > 0, std::memory_order_release);
     return count;
+}
+catch (...) {
+    return -1;
 }
 
 void overrideBlock(std::string_view blockName, uint8_t& r, uint8_t& g, uint8_t& b,

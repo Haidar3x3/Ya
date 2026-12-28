@@ -1,3 +1,4 @@
+#include <chrono>
 #include <fstream>
 #include <algorithm>
 #include "bedrock_lod/pack_colors.hpp"
@@ -317,7 +318,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.7.9 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.7.10 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -594,7 +595,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.7.9 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.7.10 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("applyRecommendedPreset", "Apply Recommended Preset (flip)", ConfigType::Toggle, "false")
@@ -891,7 +892,27 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     mLastFrameTimestampMs = now;
 
     // Follow the active resource packs so LOD colours match the textures in use.
-    if (now - mLastPackCheckMs >= 5000.0) {
+    // Textures are decoded on a background thread so the game never waits on it.
+    if (mPackLoad.valid()) {
+        if (mPackLoad.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const int textures = mPackLoad.get();
+            BedrockHooks::instance().appendDiagLog("[pack] block textures read=" + std::to_string(textures));
+            // Saved LOD stores colours, so drop it when the packs differ from last time.
+            const std::string sigFile = mDataDir + "/pack_signature.txt";
+            std::string previous;
+            if (std::ifstream in{sigFile}) std::getline(in, previous);
+            if (previous != mPackSignature) {
+                std::ofstream(sigFile, std::ios::trunc) << mPackSignature;
+                std::error_code ec;
+                std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
+                mManager->resetGeneratedSections();
+                BedrockHooks::instance().appendDiagLog("[pack] packs changed: cleared saved LOD");
+            }
+            BedrockHooks::resetCapturedHistory();
+        }
+    } else if (mLastPackCheckMs <= 0.0) {
+        mLastPackCheckMs = now + 5000.0; // first check ~10 s after the world starts drawing
+    } else if (now - mLastPackCheckMs >= 5000.0) {
         mLastPackCheckMs = now;
         const std::string worldDir = openMinecraftWorldDir();
         if (!worldDir.empty()) {
@@ -899,23 +920,9 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
             if (sig != mPackSignature || worldDir != mPackWorldDir) {
                 mPackSignature = sig;
                 mPackWorldDir = worldDir;
-                const int textures = pack::load(worldDir);
                 BedrockHooks::instance().appendDiagLog(
-                    "[pack] active packs=" + std::to_string(std::count(sig.begin(), sig.end(), ';')) +
-                    " block textures read=" + std::to_string(textures));
-
-                // Saved LOD stores colours, so drop it when the packs differ from last time.
-                const std::string sigFile = mDataDir + "/pack_signature.txt";
-                std::string previous;
-                if (std::ifstream in{sigFile}) std::getline(in, previous);
-                if (previous != sig) {
-                    std::ofstream(sigFile, std::ios::trunc) << sig;
-                    BedrockHooks::resetCapturedHistory();
-                    std::error_code ec;
-                    std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
-                    mManager->resetGeneratedSections();
-                    BedrockHooks::instance().appendDiagLog("[pack] packs changed: cleared saved LOD");
-                }
+                    "[pack] loading, active packs=" + std::to_string(std::count(sig.begin(), sig.end(), ';')));
+                mPackLoad = std::async(std::launch::async, [worldDir] { return pack::load(worldDir); });
             }
         }
     }

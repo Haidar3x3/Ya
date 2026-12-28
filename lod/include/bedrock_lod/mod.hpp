@@ -1,5 +1,6 @@
 #pragma once
 
+#include <future>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -71,6 +72,7 @@ private:
     double                        mLastPackCheckMs{0.0};
     std::string                   mPackSignature;
     std::string                   mPackWorldDir;
+    std::future<int>              mPackLoad;
     Vec3d                         mLastPlayerPos{};
     int                           mCurrentDimensionId{0};
     bool                          mHasPlayerPos{false};
