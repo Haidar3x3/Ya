@@ -560,6 +560,7 @@ std::atomic<int>      gHideRadiusChunks{5};
 std::atomic<int>      gGameViewChunks{0};  // render distance from options.txt, 0 = unknown
 std::atomic<int>      gDeviceViewChunks{0}; // radius of the area the game actually has loaded
 std::atomic<int>      gFieldOfViewDeg{70};
+std::atomic<uintptr_t> gLocalPlayer{0};
 std::atomic<float>    gCameraPitch{0.0f};
 std::atomic<int>      gCurrentDimensionId{0};
 std::atomic<float>    gLastVanillaFogStart{96.0f};
@@ -1386,6 +1387,7 @@ void sampleNearbyChunks(void* clientInstance, uint64_t tick) {
     if (!isValidPtr(clientInstance) || !gGetLocalPlayer || !gGetBlock) return;
 
     void* player = gGetLocalPlayer(clientInstance);
+    gLocalPlayer.store(reinterpret_cast<uintptr_t>(player), std::memory_order_relaxed);
     if (!isValidPtr(player)) return;
 
     const auto* pbytes = static_cast<const std::byte*>(player);
@@ -1648,6 +1650,14 @@ float BedrockHooks::loadedVanillaRadiusBlocks() noexcept {
     return gLoadedVanillaRadiusBlocks.load(std::memory_order_relaxed);
 }
 
+uintptr_t BedrockHooks::localPlayer() noexcept {
+#if defined(__ANDROID__)
+    return gLocalPlayer.load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
 void BedrockHooks::setFieldOfView(int degrees) noexcept {
 #if defined(__ANDROID__)
     if (degrees >= 30 && degrees <= 110) gFieldOfViewDeg.store(degrees, std::memory_order_relaxed);
@@ -1803,7 +1813,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.8.4 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.9.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

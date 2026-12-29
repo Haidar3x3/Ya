@@ -340,7 +340,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.8.4 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.9.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -354,13 +354,16 @@ LodConfig BedrockLodMod::effectiveConfig() const {
     if (mConfig.autoPauseNonOverworld && mCurrentDimensionId != 0) effective.enableDistantWorldGen = false;
     // Without the world files the seed is unknown, unless the player typed it in.
     int64_t typed = 0;
-    if (mRemoteWorld && !parseSeedString(mConfig.worldSeedOverride, typed)) effective.enableDistantWorldGen = false;
+    if (mRemoteWorld && !mServerSeed && !parseSeedString(mConfig.worldSeedOverride, typed)) {
+        effective.enableDistantWorldGen = false;
+    }
     return effective;
 }
 
 void BedrockLodMod::setRemoteWorld(bool remote) {
     if (remote == mRemoteWorld || !mManager) return;
     mRemoteWorld = remote;
+    mServerSeed.reset();
     stopSaveScan();
     mLastSaveScanMs = 0.0;
     mManager->updateConfig(effectiveConfig());
@@ -373,6 +376,37 @@ void BedrockLodMod::setRemoteWorld(bool remote) {
         : "[world] local world");
 }
 
+void BedrockLodMod::updateSeedProbe(const std::string& worldDir) {
+    const std::string file = mDataDir + "/seed_path.txt";
+    if (mSeedProbe.valid()) {
+        if (mSeedProbe.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        const auto paths = mSeedProbe.get();
+        if (!paths.empty()) seedprobe::save(file, paths);
+        BedrockHooks::instance().appendDiagLog("[seed] places holding this world's seed: " + std::to_string(paths.size()));
+    }
+    const uintptr_t player = BedrockHooks::localPlayer();
+    if (!player) return;
+    if (!worldDir.empty()) {
+        // A local world: learn where the game keeps the seed.
+        if (worldDir == mProbedWorld) return;
+        BedrockLevelDatInfo info{};
+        if (!readBedrockLevelDatFile(worldDir + "/level.dat", info)) return;
+        mProbedWorld = worldDir;
+        if (info.seed <= 0xFFFF && info.seed >= -0xFFFF) return;  // too common a number to search for
+        mSeedProbe = std::async(std::launch::async,
+                                [player, seed = info.seed] { return seedprobe::find(player, seed); });
+    } else if (mRemoteWorld) {
+        const auto paths = seedprobe::load(file);
+        if (paths.empty()) return;
+        const auto seed = seedprobe::read(player, paths);
+        if (!seed || seed == mServerSeed) return;  // checked again in case they switched servers
+        mServerSeed = seed;
+        BedrockHooks::instance().appendDiagLog("[seed] the server sent seed " + std::to_string(*mServerSeed));
+        mManager->updateConfig(effectiveConfig());
+        refreshWorldSeed(false);
+    }
+}
+
 void BedrockLodMod::refreshWorldSeed(bool forceLog) {
     if (!mManager) return;
 
@@ -383,6 +417,10 @@ void BedrockLodMod::refreshWorldSeed(bool forceLog) {
     std::string sourcePath;
     if (parseSeedString(mConfig.worldSeedOverride, resolvedSeed)) {
         source = "manual override";
+    } else if (mRemoteWorld) {
+        // Never borrow the seed of the last local world.
+        resolvedSeed = mServerSeed.value_or(0);
+        source = mServerSeed ? "sent by the server" : "unknown";
     } else {
         const auto dirs = candidateMinecraftWorldsDirs(mConfigDir, mDataDir);
         const auto info = detectLatestWorldLevelDat(dirs);
@@ -640,7 +678,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.8.4 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.9.0 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -966,6 +1004,7 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
         mNoLocalWorldChecks = worldDir.empty() ? mNoLocalWorldChecks + 1 : 0;
         if (mNoLocalWorldChecks >= 2) setRemoteWorld(true);
         else if (!worldDir.empty()) setRemoteWorld(false);
+        updateSeedProbe(worldDir);
         if (!worldDir.empty()) {
             const std::string sig = pack::signature(worldDir);
             if (sig != mPackSignature || worldDir != mPackWorldDir) {

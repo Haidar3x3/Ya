@@ -1,5 +1,8 @@
 #pragma once
 
+#include "bedrock_lod/seed_probe.hpp"
+#include <optional>
+#include <future>
 #include <future>
 #include <atomic>
 #include <memory>
@@ -50,6 +53,7 @@ private:
     void startSeedCrackAsync(bool forceRun);
     void stopSeedCrackAsync();
     void setRemoteWorld(bool remote);
+    void updateSeedProbe(const std::string& worldDir);
     LodConfig effectiveConfig() const;
     void registerModMenu();
     void unregisterModMenu();
@@ -84,6 +88,9 @@ private:
     bool                          mModMenuRegistered{false};
     bool                          mRemoteWorld{false};  // Realm or server: no local world files
     int                           mNoLocalWorldChecks{0};
+    std::optional<int64_t>        mServerSeed;            // read from memory on a Realm
+    std::string                   mProbedWorld;           // local world the seed path was learnt from
+    std::future<std::vector<seedprobe::Path>> mSeedProbe;
     bool                          mEnabled{false};
 };
 
