@@ -131,8 +131,9 @@ void capVertex(void*, float x, float y, float z) {
     if (gBuilding.size() < 400000)
         gBuilding.push_back({x, y, z, gColour[0], gColour[1], gColour[2], gColour[3], gLayer, gFace});
 }
-void capInfo(void*, int r, int g, int b, int face, bool water) {
-    gLayer = static_cast<float>(tex::layerFor(r, g, b, face, water));
+void capInfo(void*, float r, float g, float b, int face, bool water) {
+    auto byte = [](float v) { return static_cast<int>(v * 255.0f + 0.5f); };
+    gLayer = static_cast<float>(tex::layerFor(byte(r), byte(g), byte(b), face, water));
     gFace = static_cast<float>(face);
 }
 

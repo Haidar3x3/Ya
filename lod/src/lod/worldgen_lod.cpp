@@ -761,23 +761,6 @@ inline void evalColumnFromClimate(
     };
     outBiomeId = climateToBiome(MC_26_4, reinterpret_cast<const uint64_t*>(npSurface), nullptr);
 
-    // Deterministic ridge height lift approximating Bedrock's factor + jaggedness spline
-    // on mountain biomes so distant peaks stay tall and snowy rather than flattening to hills.
-    const bool isPeakBiome =
-        (outBiomeId == jagged_peaks || outBiomeId == frozen_peaks ||
-         outBiomeId == snowy_slopes || outBiomeId == stony_peaks ||
-         outBiomeId == grove || outBiomeId == mountains ||
-         outBiomeId == wooded_mountains);
-    if (isPeakBiome && e < 0.0f && pv > 0.1f) {
-        const float peakMask = std::clamp((-e) * 1.35f, 0.0f, 1.0f) *
-                               std::clamp((pv - 0.1f) * 1.25f, 0.0f, 1.0f);
-        const float peakAmp = (outBiomeId == jagged_peaks || outBiomeId == frozen_peaks) ? 28.0f
-                            : (outBiomeId == snowy_slopes || outBiomeId == stony_peaks)  ? 18.0f
-                                                                                         : 10.0f;
-        yFloat += peakMask * peakAmp * (0.45f + 0.55f * ridge);
-        surfaceY = std::clamp(static_cast<int>(std::lround(yFloat)), 12, 256);
-    }
-
     // Keep carved rivers gently underwater without exaggerating trenches.
     if ((outBiomeId == river || outBiomeId == frozen_river) && surfaceY >= 61 && surfaceY <= 63) {
         surfaceY = 60;

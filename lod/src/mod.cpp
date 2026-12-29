@@ -340,7 +340,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.10.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.10.1 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -678,7 +678,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.10.0 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.10.1 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -831,6 +831,7 @@ void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
     const int cz = static_cast<int>(std::floor(cameraPos.z / 16.0));
     const int radius = mConfig.lodRenderDistanceBlocks / 16 + 1;
     mSaveThread = std::thread([this, cx, cz, radius]() {
+        std::vector<int> errors, highErrors;  // estimated minus saved surface height
         const auto info = detectLatestWorldLevelDat(candidateMinecraftWorldsDirs(mConfigDir, mDataDir));
         if (!info.valid) {
             BedrockHooks::instance().appendDiagLog("[save] no world found; terrain will use the wrong seed");
@@ -839,8 +840,18 @@ void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
             BedrockHooks::instance().appendDiagLog("[save] world=" + info.path + " seed=" + std::to_string(info.seed));
             std::filesystem::path world(info.path);
             if (world.filename() == "level.dat") world = world.parent_path();
+            const WorldGenLod estimate(info.seed, info.generatorType);
             const size_t n = readSavedChunks((world / "db").string(), cx, cz, radius,
-                [this](std::shared_ptr<LodSectionData> section) {
+                [this, &estimate, &errors, &highErrors](std::shared_ptr<LodSectionData> section) {
+                    if (const FullDataPoint* real = section->at(8, 8).topOpaque(); real && errors.size() < 4000) {
+                        int y = 0, biome = 0;
+                        uint8_t r = 0, g = 0, b = 0;
+                        bool frozen = false, forest = false;
+                        estimate.sampleSurface(section->pos.worldMinX() + 8, section->pos.worldMinZ() + 8, y, biome,
+                                               r, g, b, frozen, forest);
+                        errors.push_back(y - real->maxY());
+                        if (y > 100) highErrors.push_back(y - real->maxY());
+                    }
                     if (mManager->hasRealSection(section->pos)) return;  // live capture wins
                     mManager->submitSourceSection(std::move(section));
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -850,6 +861,15 @@ void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
                     return mManager && mManager->hasRealSection({LodLevel::Lod0, x, z});
                 });
             BedrockHooks::instance().appendDiagLog("[save] loaded " + std::to_string(n) + " explored chunks from the world");
+            auto median = [](std::vector<int>& v) {
+                if (v.empty()) return std::string("n/a");
+                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+                return std::to_string(v[v.size() / 2]) + " (" + std::to_string(v.size()) + " chunks)";
+            };
+            if (!errors.empty()) {
+                BedrockHooks::instance().appendDiagLog("[height] estimate minus real, median: " + median(errors) +
+                                                       ", on high ground: " + median(highErrors));
+            }
         }
         mSaveRunning.store(false);
     });

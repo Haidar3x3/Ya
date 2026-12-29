@@ -20,7 +20,7 @@ struct TessellatorFns {
     void (*renderMeshImmediately2)(void* screenContext, void* tessellator, void* material, char* renderData){nullptr};
 
     /// Optional: told each quad's base colour and face before its color() call.
-    void (*quadInfo)(void* tessellator, int r, int g, int b, int face, bool water){nullptr};
+    void (*quadInfo)(void* tessellator, float r, float g, float b, int face, bool water){nullptr};  // colour 0..1
 
     bool isComplete() const noexcept {
         return begin && color && vertex && renderMeshImmediately2;

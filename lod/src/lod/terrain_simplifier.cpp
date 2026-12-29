@@ -72,7 +72,11 @@ inline PackedLodVertex makeVert(
 }
 
 inline int cubeTop(int y, int cube) noexcept {
-    return (y >= 0 ? (y + cube - 1) / cube : y / cube) * cube;
+    const int shifted = y + cube / 2;
+    int top = (shifted >= 0 ? shifted / cube : (shifted - cube + 1) / cube) * cube;
+    // Dry land stays above sea level.
+    if (y >= 63 && top < 63) top += cube;
+    return top;
 }
 
 inline int neighborSurfaceY(
@@ -281,11 +285,11 @@ void buildLayer(
         const int strata = ((std::abs(yTop) / 6) & 1) ? 5 : -5;
 
         if (isGreen) {
-            if (dropBlocks >= 6) {
+            if (dropBlocks >= std::max(8, step * 3)) {
                 sr = static_cast<uint8_t>(std::clamp(124 + strata, 96, 152));
                 sg = static_cast<uint8_t>(std::clamp(126 + strata, 98, 154));
                 sb = static_cast<uint8_t>(std::clamp(128 + strata, 100, 156));
-            } else if (dropBlocks >= 4) {
+            } else if (dropBlocks >= std::max(4, step * 2)) {
                 // Warm dirt-to-slate blend on mid-height ledges (avoids grey slab bands near hills).
                 sr = static_cast<uint8_t>(std::clamp(126 + strata, 98, 148));
                 sg = static_cast<uint8_t>(std::clamp(108 + strata, 84, 132));
@@ -639,7 +643,7 @@ LodSectionMesh TerrainSimplifier::buildMesh(
     }
 
     // Coarse cells are 2, 4, 8... blocks wide: give dry land heights on the same grid so they stay
-    // cubes. Rounding up keeps shores above the water.
+    // cubes.
     if (const int cube = blockStepForLevel(self.pos.level); cube > 1) {
         for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
             auto& cell = opaqueGrid[i];
