@@ -496,8 +496,11 @@ bool gHookedN[2]{};
 
 std::future<void> gLoad;
 std::string gWorld;
+std::string gTextureDir;
 
 } // namespace
+
+void setTextureDir(const std::string& dir) { gTextureDir = dir; }
 
 bool setEnabled(bool on) {
     gOn = on;
@@ -534,12 +537,12 @@ bool beginFrame(const std::string& worldDir, const std::string& packs, double x,
     const std::string key = worldDir + "|" + packs;
     if (key != gWorld || !gLoad.valid()) {
         const bool busy = gLoad.valid() && gLoad.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-        if (!worldDir.empty() && !busy) {
+        if (!busy) {  // no world folder on a Realm; the mod's textures still load
             gWorld = key;
-            gLoad = std::async(std::launch::async, [worldDir] {
+            gLoad = std::async(std::launch::async, [worldDir, textureDir = gTextureDir] {
                 try {
                     std::string report;
-                    auto layers = tex::buildLayers(worldDir, "/data/data/org.levimc.launcher/files", report);
+                    auto layers = tex::buildLayers(worldDir, textureDir, report);
                     {
                         std::lock_guard<std::mutex> lock(gMutex);
                         gLayers = std::move(layers);

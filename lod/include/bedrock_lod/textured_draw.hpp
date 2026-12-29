@@ -10,6 +10,8 @@ namespace bedrock_lod::textured {
 
 /// Puts the draw hooks in or takes them out. Returns false when the game cannot be followed.
 bool setEnabled(bool on);
+/// Folder holding the shipped block textures and the custom/ overrides.
+void setTextureDir(const std::string& dir);
 
 /// Call once per world frame. True when textured drawing works right now; the caller then
 /// renders with captureFns() and calls publish().

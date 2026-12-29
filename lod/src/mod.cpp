@@ -1086,6 +1086,7 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     if (mConfig.realTextures) {
         const std::string guard = mDataDir + "/textures_guard";
         if (mTextureFrames == 0) std::ofstream(guard) << "on";
+        textured::setTextureDir(mConfigDir + "/textures");
         if (textured::setEnabled(true)) {
             textures = textured::beginFrame(mPackWorldDir, mPackSignature, ctx.view.cameraPos.x,
                                             ctx.view.cameraPos.y, ctx.view.cameraPos.z);
