@@ -19,6 +19,10 @@ std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string&
                                  std::string& report);
 
 /// Reads one file out of a zip / APK. Exposed for tests.
-bool readZipEntry(const std::string& zip, const std::string& name, std::vector<uint8_t>& out);
+bool readZipEntry(const std::string& zip, const std::string& name, std::vector<uint8_t>& out,
+                  const std::string& mustContain = "");
+
+/// One-line summary of what a zip holds, for the log when textures are not found.
+std::string describeZip(const std::string& zip);
 
 } // namespace bedrock_lod::tex
