@@ -187,6 +187,17 @@ void LodManager::propagateParentsLocked(const SectionPos& childPos, const Vec3d&
     }
 }
 
+void LodManager::useDiskCache(bool use) {
+    bool wanted = false;
+    {
+        std::lock_guard<std::mutex> lock(mConfigMutex);
+        wanted = mConfig.enableDiskCache;
+    }
+    mCache.enableDisk(use && wanted);
+    mCache.clear();
+    resetGeneratedSections();
+}
+
 void LodManager::setWorldSeed(int64_t seed, int32_t generatorType) {
     mWorldGen.setSeed(seed, generatorType);
     resetGeneratedSections();

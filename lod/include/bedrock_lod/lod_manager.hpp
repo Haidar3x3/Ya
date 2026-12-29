@@ -38,6 +38,8 @@ public:
 
     void updateConfig(const LodConfig& config);
     void setDataDir(const std::string& dataDir);
+    /// Turns saved LOD off (Realms) or back on, and drops everything held in memory.
+    void useDiskCache(bool use);
 
     void setMeshReadyCallback(MeshReadyCallback cb);
     void setSectionEvictCallback(SectionEvictCallback cb);

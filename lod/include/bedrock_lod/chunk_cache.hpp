@@ -31,6 +31,7 @@ public:
     explicit ChunkCache(size_t maxBytes = 96ULL * 1024 * 1024);
 
     void setMaxBytes(size_t maxBytes);
+    void enableDisk(bool enabled);
     void setDiskCacheDir(const std::string& dir, bool enabled);
 
     /// Inserts or replaces section data, bumping its revision and propagating parent dirty flags.

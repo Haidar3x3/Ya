@@ -49,6 +49,8 @@ private:
     void onDimensionChanged(int dimId);
     void startSeedCrackAsync(bool forceRun);
     void stopSeedCrackAsync();
+    void setRemoteWorld(bool remote);
+    LodConfig effectiveConfig() const;
     void registerModMenu();
     void unregisterModMenu();
     void applyConfigChange(bool rescaleRings = false);
@@ -80,7 +82,8 @@ private:
     bool                          mHasPlayerPos{false};
     bool                          mDemoSeeded{false};
     bool                          mModMenuRegistered{false};
-    std::atomic<bool>             mMenuStale{false};
+    bool                          mRemoteWorld{false};  // Realm or server: no local world files
+    int                           mNoLocalWorldChecks{0};
     bool                          mEnabled{false};
 };
 

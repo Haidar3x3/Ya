@@ -340,13 +340,37 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.8.3 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.8.4 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
                   mConfig.enableStructureScan ? 1 : 0,
                   mConfig.worldSeedOverride.c_str());
     return true;
+}
+
+LodConfig BedrockLodMod::effectiveConfig() const {
+    LodConfig effective = mConfig;
+    if (mConfig.autoPauseNonOverworld && mCurrentDimensionId != 0) effective.enableDistantWorldGen = false;
+    // Without the world files the seed is unknown, unless the player typed it in.
+    int64_t typed = 0;
+    if (mRemoteWorld && !parseSeedString(mConfig.worldSeedOverride, typed)) effective.enableDistantWorldGen = false;
+    return effective;
+}
+
+void BedrockLodMod::setRemoteWorld(bool remote) {
+    if (remote == mRemoteWorld || !mManager) return;
+    mRemoteWorld = remote;
+    stopSaveScan();
+    mLastSaveScanMs = 0.0;
+    mManager->updateConfig(effectiveConfig());
+    // Saved LOD belongs to a local world: keep it out of a Realm, and the Realm out of it.
+    mManager->useDiskCache(!remote);
+    BedrockHooks::resetCapturedHistory();
+    refreshWorldSeed(false);
+    BedrockHooks::instance().appendDiagLog(remote
+        ? "[world] Realm or server: showing only terrain you have visited (type the seed to generate more)"
+        : "[world] local world");
 }
 
 void BedrockLodMod::refreshWorldSeed(bool forceLog) {
@@ -458,10 +482,7 @@ void BedrockLodMod::applyConfigChange(bool rescaleRings) {
 
     mConfig.saveToFile(mConfigDir + "/config.json");
     if (mManager) {
-        LodConfig effective = mConfig;
-        if (mConfig.autoPauseNonOverworld && mCurrentDimensionId != 0) {
-            effective.enableDistantWorldGen = false;
-        }
+        const LodConfig effective = effectiveConfig();
         mManager->updateConfig(effective);
     }
     BedrockHooks::applyLiveConfig(mConfig);
@@ -599,7 +620,6 @@ void BedrockLodMod::registerModMenu() {
             applyConfigChange(false);
             BedrockHooks::instance().appendDiagLog(
                 "[modmenu] Applied v2.7.0 Recommended Preset (512m, 40k quads, verify solid + fill blank, vibrance=1.12)");
-            mMenuStale = true;  // re-registered outside this callback
             return;
         } else if (key == "clearLodCache") {
             BedrockHooks::resetCapturedHistory();
@@ -620,7 +640,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.8.3 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
+        .description("v2.8.4 (MC 1.26.71.1 / cubiomes MC_26_4) Always hides verified-solid real chunks with fillBlankLoadedChunks ON, fixes nearClip dead-code bug, skips unknown grey blocks in save/live capture, and wipes stale .blod cache on upgrade.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -758,6 +778,7 @@ void BedrockLodMod::onCapturedSection(std::shared_ptr<LodSectionData> section) {
 // Fills explored terrain from the world's save files on a background thread.
 void BedrockLodMod::updateSaveScan(const Vec3d& cameraPos, double nowMs) {
     if (mSaveRunning.load() || mCurrentDimensionId != 0) return;
+    if (mRemoteWorld || openMinecraftWorldDir().empty()) return;  // never read another world's save
     if (mLastSaveScanMs > 0.0) {
         if (nowMs - mLastSaveScanMs < 60000.0) return;
         const double dx = cameraPos.x - mLastSaveScanPos.x, dz = cameraPos.z - mLastSaveScanPos.z;
@@ -853,11 +874,7 @@ void BedrockLodMod::onDimensionChanged(int dimId) {
         std::string("[dim] Dimension changed -> ") + name +
         ((mConfig.autoPauseNonOverworld && dimId != 0) ? " (pausing Overworld cubiomes gen)" : " (active)"));
     if (mManager) {
-        LodConfig effective = mConfig;
-        if (mConfig.autoPauseNonOverworld && dimId != 0) {
-            effective.enableDistantWorldGen = false;
-        }
-        mManager->updateConfig(effective);
+        mManager->updateConfig(effectiveConfig());
         mManager->resetGeneratedSections();
     }
 }
@@ -946,6 +963,9 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     } else if (now - mLastPackCheckMs >= 5000.0) {
         mLastPackCheckMs = now;
         const std::string worldDir = openMinecraftWorldDir();
+        mNoLocalWorldChecks = worldDir.empty() ? mNoLocalWorldChecks + 1 : 0;
+        if (mNoLocalWorldChecks >= 2) setRemoteWorld(true);
+        else if (!worldDir.empty()) setRemoteWorld(false);
         if (!worldDir.empty()) {
             const std::string sig = pack::signature(worldDir);
             if (sig != mPackSignature || worldDir != mPackWorldDir) {
@@ -959,7 +979,7 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     }
 
     // Periodically re-check level.dat seed in auto mode (handles switching worlds in one session).
-    if (mConfig.enableDistantWorldGen &&
+    if (!mRemoteWorld && mConfig.enableDistantWorldGen &&
         (mConfig.worldSeedOverride.empty() || mConfig.worldSeedOverride == "auto") &&
         (now - mLastSeedCheckMs >= 15000.0)) {
         mLastSeedCheckMs = now;
@@ -973,10 +993,6 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
         }
     }
 
-    if (mMenuStale.exchange(false)) {
-        unregisterModMenu();
-        registerModMenu();
-    }
     // Read the real render distance from the game's own options file.
     static double lastViewReadMs = -1.0e9;
     if (now - lastViewReadMs >= 5000.0) {

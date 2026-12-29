@@ -182,6 +182,11 @@ void ChunkCache::setDiskCacheDir(const std::string& dir, bool enabled) {
     }
 }
 
+void ChunkCache::enableDisk(bool enabled) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mDiskEnabled = enabled && !mDiskDir.empty();
+}
+
 void ChunkCache::put(std::shared_ptr<LodSectionData> section, bool persistToDisk) {
     if (!section) return;
     const SectionPos key = section->pos;
