@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "bedrock_lod/rebuild_gate.hpp"
 #include "bedrock_lod/terrain_density.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/chunk_cache.hpp"
@@ -43,6 +44,19 @@ void check(bool cond, const char* name, const std::string& detail = {}) {
         if (!detail.empty()) std::cerr << " — " << detail;
         std::cerr << "\n";
     }
+}
+
+void testRebuildGate() {
+    RebuildGate g;
+    const bool first = g.needed(0.0, 0, 80, 0, 0, 1, 0, false);
+    const bool still = g.needed(50.0, 0.5, 80, 0, 0, 1, 1, false);
+    const bool moved = g.needed(60.0, 2.0, 80, 0, 0, 1, 0, false);
+    const bool turned = g.needed(70.0, 2.0, 80, 0, 1, 0, 0, false);
+    const bool looked = g.needed(80.0, 2.0, 80, 0, 1, 0, 20, false);
+    const bool changed = g.needed(90.0, 2.0, 80, 0, 1, 0, 20, true);
+    const bool aged = g.needed(400.0, 2.0, 80, 0, 1, 0, 20, false);
+    check(first && !still && moved && turned && looked && changed && aged,
+          "Textured LOD is rebuilt only when the view or the data changes");
 }
 
 void testVertexAndDataPacking() {
@@ -2885,6 +2899,7 @@ void testVanillaTerrainHeights() {
 int main() {
     testVanillaTerrainHeights();
     std::cout << "=== BedrockLOD Standalone Unit Test & Benchmark Suite ===\n";
+    testRebuildGate();
     testVertexAndDataPacking();
     testGreedyMeshingAndSkirts();
     testHierarchicalDownsamplingAndWater();

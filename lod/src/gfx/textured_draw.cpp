@@ -106,6 +106,8 @@ double gCam[3]{};                // camera of gPublished, guarded
 double gBuildCam[3]{};
 float gFog[3]{};  // guarded
 float gBuildFog[3]{};
+uint64_t gGeneration{0};  // guarded
+std::atomic<bool> gPlaced{false};
 std::chrono::steady_clock::time_point gPublishedAt{};  // guarded
 std::vector<uint8_t> gLayers;    // guarded; uploaded by the draw thread
 bool gLayersDirty{false};
@@ -218,7 +220,7 @@ out highp float vDepth;
 flat out ivec3 vInfo;
 void main() {
     highp vec3 p = aPos - uShift;
-    highp vec3 w = aPos / 1.004 - uShift + uOrigin;  // 1.004 = kLodDepthPush
+    highp vec3 w = aPos / 1.004 + uOrigin;  // 1.004 = kLodDepthPush
     int face = int(aInfo.y + 0.5);
     vUv = face <= 1 ? w.xz : vec2(face <= 3 ? w.x : w.z, aDepth);
     vDepth = aDepth;
@@ -345,14 +347,22 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
     gTerrainSeenAt.store(gFrame.load());
 
     static std::vector<Vertex> mine;
+    static uint64_t mineGeneration = 0;
+    bool fresh = false;
     std::vector<uint8_t> layers;
     double cam[3];
     float fog[3];
     {
         std::lock_guard<std::mutex> lock(gMutex);
         // Nothing new for a while means the LOD is switched off or in another dimension.
-        if (std::chrono::steady_clock::now() - gPublishedAt < std::chrono::milliseconds(500)) mine = gPublished;
-        else mine.clear();
+        if (std::chrono::steady_clock::now() - gPublishedAt >= std::chrono::milliseconds(500)) {
+            mine.clear();
+            mineGeneration = 0;
+        } else if (mineGeneration != gGeneration) {
+            mine = gPublished;
+            mineGeneration = gGeneration;
+            fresh = true;
+        }
         std::memcpy(cam, gCam, sizeof cam);
         std::memcpy(fog, gFog, sizeof fog);
         if (gLayersDirty) {
@@ -371,6 +381,7 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
         good = good && std::fabs(off[i]) < 6.0f;
     }
     if (good) std::memcpy(shift, off, sizeof shift);
+    gPlaced = good;
 
     GLint program = 0, vao = 0, buffer = 0, unit = 0, texture = 0, sampler = 0, unpack = 0, align = 4, rowLen = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
@@ -411,7 +422,9 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
             glUseProgram(gProg);
             glBindVertexArray(gVao);
             glBindBuffer(GL_ARRAY_BUFFER, gVbo);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mine.size() * sizeof(Vertex)), mine.data(), GL_STREAM_DRAW);
+            if (fresh) {
+                glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mine.size() * sizeof(Vertex)), mine.data(), GL_DYNAMIC_DRAW);
+            }
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gIbo);
             if (quads > gIndexed) {
                 std::vector<uint32_t> idx;
@@ -663,10 +676,18 @@ const TessellatorFns& captureFns() {
 void publish() {
     std::lock_guard<std::mutex> lock(gMutex);
     gPublished.swap(gBuilding);
+    ++gGeneration;
     std::memcpy(gCam, gBuildCam, sizeof gCam);
     std::memcpy(gFog, gBuildFog, sizeof gFog);
     gPublishedAt = std::chrono::steady_clock::now();
 }
+
+void keepAlive() {
+    std::lock_guard<std::mutex> lock(gMutex);
+    gPublishedAt = std::chrono::steady_clock::now();
+}
+
+bool canReuse() { return gPlaced.load(); }
 
 std::string takeLog() {
     std::lock_guard<std::mutex> lock(gMutex);

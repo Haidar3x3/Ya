@@ -1,6 +1,7 @@
 #include <chrono>
 #include <fstream>
 #include <algorithm>
+#include "bedrock_lod/rebuild_gate.hpp"
 #include "bedrock_lod/pack_colors.hpp"
 #include "bedrock_lod/textured_draw.hpp"
 #include "bedrock_lod/save_reader.hpp"
@@ -348,7 +349,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.12.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.13.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -686,7 +687,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.12.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
+        .description("v2.13.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -1134,23 +1135,45 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     }
 #endif
 
-    mRenderer->renderViaTessellator(
-        ctx.view,
-        mConfig,
-        ctx.screenContext,
-        ctx.tessellator,
-        ctx.material,
+    // Textured quads stay on the GPU, so they are only rebuilt when the view or the LOD changed.
+    auto view = ctx.view;
+    bool rebuild = true;
 #if defined(__ANDROID__)
-        textures ? textured::captureFns() : ctx.tessFns,
+    if (textures) {
+        static RebuildGate gate;
+        const bool changed = !pending.empty() || !textured::canReuse();
+        rebuild = gate.needed(now, view.cameraPos.x, view.cameraPos.y, view.cameraPos.z, view.cameraForward.x,
+                              view.cameraForward.z, view.cameraPitchDeg, changed);
+        view.tanHalfFovX *= RebuildGate::kFovPad;
+        view.tanHalfFovY *= RebuildGate::kFovPad;
+    }
+#endif
+    static RuntimeStats lastStats{};
+    if (rebuild) {
+        mRenderer->renderViaTessellator(
+            view,
+            mConfig,
+            ctx.screenContext,
+            ctx.tessellator,
+            ctx.material,
+#if defined(__ANDROID__)
+            textures ? textured::captureFns() : ctx.tessFns,
 #else
-        ctx.tessFns,
+            ctx.tessFns,
 #endif
-        stats,
-        &BedrockHooks::isChunkLoadedInVanilla,
-        hasGrid ? &mLoadedGrid : nullptr);
+            stats,
+            &BedrockHooks::isChunkLoadedInVanilla,
+            hasGrid ? &mLoadedGrid : nullptr);
+        lastStats = stats;
 #if defined(__ANDROID__)
-    if (textures) textured::publish();
+        if (textures) textured::publish();
 #endif
+    } else {
+        stats = lastStats;
+#if defined(__ANDROID__)
+        textured::keepAlive();
+#endif
+    }
     (void)textures;
 
     if (now - mLastDiagDumpMs >= 5000.0) {

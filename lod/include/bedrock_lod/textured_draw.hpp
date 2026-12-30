@@ -20,6 +20,10 @@ bool beginFrame(const std::string& worldDir, const std::string& packs, double ca
 /// Stand-ins for the game's tessellator that only collect the quads.
 const TessellatorFns& captureFns();
 void publish();
+/// Keeps drawing the last published quads this frame.
+void keepAlive();
+/// True when the draw can follow the camera, so published quads may be reused.
+bool canReuse();
 
 /// Lines to be written to the diagnostics log (empty when there is nothing new).
 std::string takeLog();

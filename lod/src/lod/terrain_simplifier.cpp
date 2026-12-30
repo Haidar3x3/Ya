@@ -673,7 +673,7 @@ LodSectionMesh TerrainSimplifier::buildMesh(
     // Soft corner shadows like the game's smooth lighting: a corner darkens when the columns
     // touching it stand higher. The tops themselves keep their true colour.
     const int hillStep = std::max(1, blockStepForLevel(self.pos.level));
-    if (static_cast<int>(self.pos.level) <= 2) {
+    if (static_cast<int>(self.pos.level) <= 1) {
         for (int x = 0; x < kSectionCells; ++x) {
             for (int z = 0; z < kSectionCells; ++z) {
                 auto& cell = opaqueGrid[x * kSectionCells + z];
