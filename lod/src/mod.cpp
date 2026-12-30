@@ -272,12 +272,12 @@ bool BedrockLodMod::load() {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
     }
 
-    // Cached far terrain from before 2.12.0 has the old estimated heights.
-    const std::string terrainStamp = mDataDir + "/terrain_v2.stamp";
+    // Cached far terrain from before 2.12.0 has the old colours baked in.
+    const std::string terrainStamp = mDataDir + "/terrain_v3.stamp";
     if (!std::filesystem::exists(terrainStamp, ec)) {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
         std::filesystem::create_directories(mDataDir, ec);
-        std::ofstream(terrainStamp) << "2\n";
+        std::ofstream(terrainStamp) << "3\n";
     }
 
     gUserSettingsPath = mDataDir + "/user_settings.json";
