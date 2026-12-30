@@ -56,6 +56,9 @@ inline constexpr uint8_t kVertNormalMask = 0x07; // Bits 0..2: FaceDir (0..5)
 inline constexpr uint8_t kVertWaterBit   = 0x40; // Bit 6: water/translucent pass
 inline constexpr uint8_t kVertSkirtBit   = 0x80; // Bit 7: boundary skirt vertex
 
+/// What a surface is made of; picks the block texture of a far quad.
+enum class BlockLook : uint8_t { Plain, Grass, SnowyGrass, Sand, Snow, Stone, Dirt, Leaves, Water };
+
 /// Mobile-optimized 16-byte aligned vertex for OpenGL ES 3.0.
 /// Cuts memory bandwidth by ~33-55% compared to 24-36 byte standard terrain vertices.
 struct alignas(4) PackedLodVertex {
@@ -69,11 +72,12 @@ struct alignas(4) PackedLodVertex {
     uint8_t  flagsAndNormal;  // bits 0..2 = FaceDir, bit 6 = water, bit 7 = skirt
     uint8_t  light;           // (skyLight << 4) | blockLight (0..15 each)
     uint8_t  ao;              // Ambient occlusion factor (0..255, 255 = unoccluded)
-    uint8_t  reserved;        // Padding for 16-byte cache alignment
+    uint8_t  look;            // BlockLook
     uint16_t lodMeta;         // Encodes detail level (bits 0..3) and height delta scale
+    uint8_t  topR{0}, topG{0}, topB{0}, pad{0};  // colour of the block's top (grass fringe on sides)
 };
 
-static_assert(sizeof(PackedLodVertex) == 16, "PackedLodVertex must be exactly 16 bytes for ARM64 TBDR alignment");
+static_assert(sizeof(PackedLodVertex) == 20, "PackedLodVertex must stay 20 bytes");
 
 /// Unique coordinate of an LOD section in the hierarchical grid.
 struct SectionPos {

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -91,8 +92,11 @@ bool writePointer(void** at, void* value) {
 
 struct Vertex {
     float x, y, z;
-    uint8_t r, g, b, a;
-    float layer, face;
+    uint8_t albedo[4];  // block colour, alpha = fog amount
+    uint8_t top[4];     // block top colour, alpha = light / 1.25
+    uint8_t look, face, steep, alpha;
+    float depth;        // blocks below the quad's top edge
+    uint8_t shade[4];   // soft corner shadow in r
 };
 
 std::mutex gMutex;
@@ -100,6 +104,8 @@ std::vector<Vertex> gBuilding;   // world thread only
 std::vector<Vertex> gPublished;  // guarded by gMutex
 double gCam[3]{};                // camera of gPublished, guarded
 double gBuildCam[3]{};
+float gFog[3]{};  // guarded
+float gBuildFog[3]{};
 std::chrono::steady_clock::time_point gPublishedAt{};  // guarded
 std::vector<uint8_t> gLayers;    // guarded; uploaded by the draw thread
 bool gLayersDirty{false};
@@ -118,23 +124,37 @@ void addLog(const std::string& line) {
 
 // ------------------------------------------------------------ collecting quads
 
-uint8_t gColour[4]{255, 255, 255, 255};
-float gLayer{0.0f}, gFace{1.0f};
+uint8_t toByte(float v) { return static_cast<uint8_t>(v <= 0 ? 0 : v >= 1 ? 255 : v * 255.0f + 0.5f); }
+
+Vertex gQuad{};  // world thread: the current quad's shared values
+float gTopY{0.0f};
 
 void capBegin(void*, void*, int, int, int) {}
 void capFlush(void*, void*, void*, char*) {}
-void capColor(void*, float r, float g, float b, float a) {
-    auto byte = [](float v) { return static_cast<uint8_t>(v <= 0 ? 0 : v >= 1 ? 255 : v * 255.0f); };
-    gColour[0] = byte(r), gColour[1] = byte(g), gColour[2] = byte(b), gColour[3] = byte(a);
+void capColor(void*, float r, float, float, float a) {
+    gQuad.shade[0] = toByte(r);
+    gQuad.alpha = toByte(a);
 }
 void capVertex(void*, float x, float y, float z) {
-    if (gBuilding.size() < 400000)
-        gBuilding.push_back({x, y, z, gColour[0], gColour[1], gColour[2], gColour[3], gLayer, gFace});
+    if (gBuilding.size() >= 400000) return;
+    Vertex v = gQuad;
+    v.x = x, v.y = y, v.z = z;
+    v.depth = (gTopY - y) / 1.004f;  // 1.004 = kLodDepthPush
+    gBuilding.push_back(v);
 }
-void capInfo(void*, float r, float g, float b, int face, bool water) {
-    auto byte = [](float v) { return static_cast<int>(v * 255.0f + 0.5f); };
-    gLayer = static_cast<float>(tex::layerFor(byte(r), byte(g), byte(b), face, water));
-    gFace = static_cast<float>(face);
+void capInfo(void*, const QuadLook& q) {
+    for (int i = 0; i < 3; ++i) {
+        gQuad.albedo[i] = toByte(q.albedo[i]);
+        gQuad.top[i] = toByte(q.top[i]);
+        gBuildFog[i] = q.fog[i];
+    }
+    gQuad.albedo[3] = toByte(q.fogT);
+    gQuad.top[3] = toByte(q.light / 1.25f);
+    gQuad.look = static_cast<uint8_t>(q.look);
+    gQuad.face = static_cast<uint8_t>(q.face);
+    // Taller than one step down per step along: a real cliff, so rock shows below the top blocks.
+    gQuad.steep = q.height > static_cast<float>(q.step) * 1.5f + 1.0f ? 1 : 0;
+    gTopY = q.topY;
 }
 
 // ------------------------------------------------------------ drawing
@@ -178,39 +198,79 @@ const Terrain& study(GLuint id) {
     return gPrograms.emplace(id, t).first->second;
 }
 
+// Looks (BlockLook): 0 plain, 1 grass, 2 snowy grass, 3 sand, 4 snow, 5 stone, 6 dirt, 7 leaves,
+// 8 water. Layers as in tex_layers.hpp.
 constexpr const char* kVertexShader = R"(#version 300 es
 layout(location = 0) in highp vec3 aPos;
-layout(location = 1) in lowp vec4 aColour;
-layout(location = 2) in mediump vec2 aInfo;
+layout(location = 1) in lowp vec4 aAlbedo;
+layout(location = 2) in lowp vec4 aTop;
+layout(location = 3) in mediump vec4 aInfo;
+layout(location = 4) in highp float aDepth;
+layout(location = 5) in lowp vec4 aShade;
 uniform highp mat4 uViewProj;
 uniform highp vec3 uShift;
 uniform highp vec3 uOrigin;
-out lowp vec4 vColour;
-out highp vec3 vUv;
+out lowp vec3 vAlbedo;
+out lowp vec3 vTop;
+out mediump vec3 vLight;  // light, fog, alpha
+out highp vec2 vUv;
+out highp float vDepth;
+flat out ivec3 vInfo;
 void main() {
     highp vec3 p = aPos - uShift;
     highp vec3 w = aPos / 1.004 - uShift + uOrigin;  // 1.004 = kLodDepthPush
     int face = int(aInfo.y + 0.5);
-    highp vec2 uv = face <= 1 ? w.xz : (face <= 3 ? vec2(w.x, -w.y) : vec2(w.z, -w.y));
-    vUv = vec3(uv, aInfo.x);
-    vColour = aColour;
+    vUv = face <= 1 ? w.xz : vec2(face <= 3 ? w.x : w.z, aDepth);
+    vDepth = aDepth;
+    vAlbedo = aAlbedo.rgb;
+    vTop = aTop.rgb;
+    vLight = vec3(aTop.a * 1.25 * aShade.r, aAlbedo.a, aInfo.w / 255.0);
+    vInfo = ivec3(int(aInfo.x + 0.5), face, int(aInfo.z + 0.5));
     gl_Position = uViewProj * vec4(p, 1.0);
 }
 )";
 constexpr const char* kFragmentShader = R"(#version 300 es
 precision highp float;
 uniform mediump sampler2DArray uTex;
-in lowp vec4 vColour;
-in highp vec3 vUv;
+uniform vec3 uFog;
+uniform float uGrassAvg;
+uniform float uLeafAvg;
+in lowp vec3 vAlbedo;
+in lowp vec3 vTop;
+in mediump vec3 vLight;
+in highp vec2 vUv;
+in highp float vDepth;
+flat in ivec3 vInfo;
 out vec4 oColour;
 void main() {
-    float d = texture(uTex, vec3(vUv.xy, floor(vUv.z + 0.5))).r * 2.0;
-    oColour = vec4(vColour.rgb * d, vColour.a);
+    int look = vInfo.x, face = vInfo.y;
+    bool steep = vInfo.z == 1;
+    bool side = face >= 2;
+    float below = vDepth - 0.001;
+    int layer = 0;  // flat colour
+    vec3 tint = vAlbedo;
+    if (look == 1 || look == 2) {
+        vec3 grass = side ? vTop : vAlbedo;
+        if (face == 0) layer = 3;
+        else if (!side) { layer = look == 1 ? 1 : 6; tint = grass / uGrassAvg; }
+        else if (below < 1.0 || !steep) { layer = look == 1 ? 2 : 7; tint = grass / uGrassAvg; }
+        else layer = below < 4.0 ? 3 : 4;
+    } else if (look == 3) layer = (side && steep && below >= 4.0) ? 4 : 5;
+    else if (look == 4) layer = (side && steep && below >= 3.0) ? 4 : 6;
+    else if (look == 5) layer = 4;
+    else if (look == 6) layer = 3;
+    else if (look == 7) { layer = 8; tint = vAlbedo / uLeafAvg; }
+    vec4 t = texture(uTex, vec3(vUv, float(layer)));
+    bool tinted = layer == 0 || layer == 1 || layer == 8 || (layer == 2 && t.a > 0.5);
+    vec3 colour = tinted ? t.rgb * tint : t.rgb;
+    colour = mix(colour * vLight.x, uFog, vLight.y);
+    oColour = vec4(colour, vLight.z);
 }
 )";
 
 GLuint gProg = 0, gVao = 0, gVbo = 0, gIbo = 0, gTex = 0;
-GLint gUViewProj = -1, gUShift = -1, gUOrigin = -1;
+GLint gUViewProj = -1, gUShift = -1, gUOrigin = -1, gUFog = -1, gUGrass = -1, gULeaf = -1;
+float gGrassAvg = 0.576f, gLeafAvg = 0.55f;
 size_t gIndexed = 0;
 
 GLuint compile(GLenum kind, const char* source) {
@@ -243,6 +303,9 @@ bool makeObjects() {
     gUViewProj = glGetUniformLocation(p, "uViewProj");
     gUShift = glGetUniformLocation(p, "uShift");
     gUOrigin = glGetUniformLocation(p, "uOrigin");
+    gUFog = glGetUniformLocation(p, "uFog");
+    gUGrass = glGetUniformLocation(p, "uGrassAvg");
+    gULeaf = glGetUniformLocation(p, "uLeafAvg");
     glGenVertexArrays(1, &gVao);
     glGenBuffers(1, &gVbo);
     glGenBuffers(1, &gIbo);
@@ -284,12 +347,14 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
     static std::vector<Vertex> mine;
     std::vector<uint8_t> layers;
     double cam[3];
+    float fog[3];
     {
         std::lock_guard<std::mutex> lock(gMutex);
         // Nothing new for a while means the LOD is switched off or in another dimension.
         if (std::chrono::steady_clock::now() - gPublishedAt < std::chrono::milliseconds(500)) mine = gPublished;
         else mine.clear();
         std::memcpy(cam, gCam, sizeof cam);
+        std::memcpy(fog, gFog, sizeof fog);
         if (gLayersDirty) {
             layers = gLayers;
             gLayersDirty = false;
@@ -327,6 +392,8 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
 
     if (makeObjects()) {
         if (!layers.empty()) {
+            gGrassAvg = tex::tintedAverage(layers, tex::GrassTop);
+            gLeafAvg = tex::tintedAverage(layers, tex::Leaves);
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -354,12 +421,19 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
                 glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(idx.size() * 4), idx.data(), GL_STATIC_DRAW);
                 gIndexed = quads;
             }
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(0));
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void*>(12));
-            glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(16));
+            auto attribute = [](GLuint at, GLint n, GLenum type, GLboolean normalise, size_t offset) {
+                glEnableVertexAttribArray(at);
+                glVertexAttribPointer(at, n, type, normalise, sizeof(Vertex), reinterpret_cast<void*>(offset));
+            };
+            attribute(0, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, x));
+            attribute(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, albedo));
+            attribute(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, top));
+            attribute(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, offsetof(Vertex, look));
+            attribute(4, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, depth));
+            attribute(5, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, shade));
+            glUniform3f(gUFog, fog[0], fog[1], fog[2]);
+            glUniform1f(gUGrass, gGrassAvg);
+            glUniform1f(gULeaf, gLeafAvg);
             glBindTexture(GL_TEXTURE_2D_ARRAY, gTex);
             glBindSampler(0, 0);
             glUniformMatrix4fv(gUViewProj, 1, GL_FALSE, joined);
@@ -590,6 +664,7 @@ void publish() {
     std::lock_guard<std::mutex> lock(gMutex);
     gPublished.swap(gBuilding);
     std::memcpy(gCam, gBuildCam, sizeof gCam);
+    std::memcpy(gFog, gBuildFog, sizeof gFog);
     gPublishedAt = std::chrono::steady_clock::now();
 }
 

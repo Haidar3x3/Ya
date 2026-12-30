@@ -13,8 +13,9 @@ struct TopCell {
     int16_t maxY{0};
     uint8_t r{0}, g{0}, b{0}, a{255};
     uint8_t light{0xF0};
-    uint8_t ao{255};
+    std::array<uint8_t, 4> ao{255, 255, 255, 255};  // corners x0z0, x0z1, x1z1, x1z0
     uint8_t flags{0};
+    BlockLook look{BlockLook::Plain};
 
     bool mergeableWith(const TopCell& o) const noexcept {
         return valid && o.valid
@@ -22,9 +23,24 @@ struct TopCell {
             && r == o.r && g == o.g && b == o.b && a == o.a
             && light == o.light
             && ao == o.ao
-            && flags == o.flags;
+            && flags == o.flags
+            && look == o.look;
     }
 };
+
+BlockLook lookFor(int r, int g, int b, uint8_t flags) noexcept {
+    if ((flags & kDataFlagFoliage) != 0) return BlockLook::Leaves;
+    const bool white = r > 200 && g > 205 && b > 210;
+    if (white) return (flags & kDataFlagSnowCliff) != 0 ? BlockLook::SnowyGrass : BlockLook::Snow;
+    // Grassy columns stay grass even with olive tints (savanna, badlands, swamp).
+    const bool grey = std::abs(r - g) <= 6 && b >= g - 4;
+    if ((flags & kDataFlagGrassSide) != 0 && !grey && g * 100 >= r * 85) return BlockLook::Grass;
+    if (g > r && g > b + 8) return BlockLook::Grass;
+    if (r > 175 && g > 160 && b < r - 25) return BlockLook::Sand;
+    if (std::max({r, g, b}) - std::min({r, g, b}) < 22) return BlockLook::Stone;
+    if (r > g && g > b && r < 180 && r < g * 3 / 2) return BlockLook::Dirt;
+    return BlockLook::Plain;
+}
 
 inline void emitQuad(
     std::vector<PackedLodVertex>& verts,
@@ -52,7 +68,8 @@ inline PackedLodVertex makeVert(
     int x, int y, int z,
     uint8_t r, uint8_t g, uint8_t b, uint8_t a,
     FaceDir dir, bool isWater, bool isSkirt,
-    uint8_t light, uint8_t ao, LodLevel level) noexcept
+    uint8_t light, uint8_t ao, LodLevel level,
+    BlockLook look, uint8_t topR, uint8_t topG, uint8_t topB) noexcept
 {
     uint8_t flags = static_cast<uint8_t>(dir) & kVertNormalMask;
     if (isWater) flags |= kVertWaterBit;
@@ -66,8 +83,9 @@ inline PackedLodVertex makeVert(
         flags,
         light,
         ao,
-        0,
-        static_cast<uint16_t>(level)
+        static_cast<uint8_t>(look),
+        static_cast<uint16_t>(level),
+        topR, topG, topB, 0
     };
 }
 
@@ -187,13 +205,13 @@ void buildLayer(
             int w = 1;
             int h = 1;
             if (opts.enableGreedyMeshing) {
-                while (x + w < kSectionCells) {
+                while (cell.ao[0] == cell.ao[3] && cell.ao[1] == cell.ao[2] && x + w < kSectionCells) {
                     const int nIdx = (x + w) * kSectionCells + z;
                     if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx])) break;
                     ++w;
                 }
                 bool canGrow = true;
-                while (z + h < kSectionCells && canGrow) {
+                while (cell.ao[0] == cell.ao[1] && cell.ao[3] == cell.ao[2] && z + h < kSectionCells && canGrow) {
                     for (int dx = 0; dx < w; ++dx) {
                         const int nIdx = (x + dx) * kSectionCells + (z + h);
                         if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx])) {
@@ -217,12 +235,11 @@ void buildLayer(
             const int z1 = (z + h) * step;
             const int y  = cell.maxY;
 
-            emitQuad(
-                verts, indices,
-                makeVert(x0, y, z0, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light, cell.ao, level),
-                makeVert(x0, y, z1, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light, cell.ao, level),
-                makeVert(x1, y, z1, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light, cell.ao, level),
-                makeVert(x1, y, z0, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light, cell.ao, level));
+            auto top = [&](int vx, int vz, int corner) {
+                return makeVert(vx, y, vz, cell.r, cell.g, cell.b, cell.a, FaceDir::Up, isWater, false, cell.light,
+                                cell.ao[static_cast<size_t>(corner)], level, cell.look, cell.r, cell.g, cell.b);
+            };
+            emitQuad(verts, indices, top(x0, z0, 0), top(x0, z1, 1), top(x1, z1, 2), top(x1, z0, 3));
 
             if (foliageMode && level == LodLevel::Lod0 && cell.minY > kMinWorldY) {
                 // Shaded tree crown underside at LOD0 only so distant hills avoid floating dark slabs.
@@ -232,10 +249,10 @@ void buildLayer(
                 const int yb = cell.minY;
                 emitQuad(
                     verts, indices,
-                    makeVert(x0, yb, z0, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, cell.ao, level),
-                    makeVert(x1, yb, z0, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, cell.ao, level),
-                    makeVert(x1, yb, z1, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, cell.ao, level),
-                    makeVert(x0, yb, z1, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, cell.ao, level));
+                    makeVert(x0, yb, z0, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, 255, level, cell.look, cell.r, cell.g, cell.b),
+                    makeVert(x1, yb, z0, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, 255, level, cell.look, cell.r, cell.g, cell.b),
+                    makeVert(x1, yb, z1, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, 255, level, cell.look, cell.r, cell.g, cell.b),
+                    makeVert(x0, yb, z1, dr, dg, db, cell.a, FaceDir::Down, false, false, cell.light, 255, level, cell.look, cell.r, cell.g, cell.b));
                 outMin.y = std::min(outMin.y, static_cast<float>(yb));
             }
 
@@ -331,13 +348,16 @@ void buildLayer(
         int16_t yBot{0};
         uint8_t r{0}, g{0}, b{0}, a{255};
         uint8_t light{0xF0};
+        uint8_t tr{0}, tg{0}, tb{0};
+        BlockLook look{BlockLook::Plain};
 
         bool sameAs(const SideFaceSample& o) const noexcept {
             return valid && o.valid
                 && isSkirt == o.isSkirt
                 && yTop == o.yTop && yBot == o.yBot
                 && r == o.r && g == o.g && b == o.b && a == o.a
-                && light == o.light;
+                && light == o.light
+                && look == o.look && tr == o.tr && tg == o.tg && tb == o.tb;
         }
     };
 
@@ -363,6 +383,7 @@ void buildLayer(
             s.yBot = static_cast<int16_t>(yBot);
             s.r = sr; s.g = sg; s.b = sb; s.a = cell.a;
             s.light = cell.light;
+            s.look = cell.look; s.tr = cell.r; s.tg = cell.g; s.tb = cell.b;
             return s;
         }
 
@@ -393,6 +414,7 @@ void buildLayer(
         s.yBot = static_cast<int16_t>(yBot);
         s.r = sr; s.g = sg; s.b = sb; s.a = cell.a;
         s.light = cell.light;
+        s.look = cell.look; s.tr = cell.r; s.tg = cell.g; s.tb = cell.b;
         return s;
     };
 
@@ -427,17 +449,17 @@ void buildLayer(
                 if (isNorth) {
                     emitQuad(
                         verts, indices,
-                        makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 248, level),
-                        makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 224, level),
-                        makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 224, level),
-                        makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 248, level));
+                        makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
                 } else {
                     emitQuad(
                         verts, indices,
-                        makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 248, level),
-                        makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 224, level),
-                        makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 224, level),
-                        makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 248, level));
+                        makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
                 }
                 outMin.y = std::min(outMin.y, static_cast<float>(cur.yBot));
                 x += run;
@@ -477,17 +499,17 @@ void buildLayer(
                 if (isWest) {
                     emitQuad(
                         verts, indices,
-                        makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 244, level),
-                        makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 220, level),
-                        makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 220, level),
-                        makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 244, level));
+                        makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
                 } else {
                     emitQuad(
                         verts, indices,
-                        makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 244, level),
-                        makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 220, level),
-                        makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 220, level),
-                        makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 244, level));
+                        makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
+                        makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
                 }
                 outMin.y = std::min(outMin.y, static_cast<float>(cur.yBot));
                 z += run;
@@ -495,25 +517,6 @@ void buildLayer(
             }
         }
     }
-}
-
-uint8_t computeCornerAo(
-    const std::array<TopCell, kSectionCells * kSectionCells>& grid,
-    int x, int z, int y) noexcept
-{
-    int higher = 0;
-    for (int dz = -1; dz <= 1; ++dz) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dz == 0) continue;
-            const int nx = x + dx;
-            const int nz = z + dz;
-            if (nx < 0 || nx >= kSectionCells || nz < 0 || nz >= kSectionCells) continue;
-            const auto& n = grid[nx * kSectionCells + nz];
-            if (n.valid && n.maxY > y) ++higher;
-        }
-    }
-    const int occ = std::min(higher * 8, 64);
-    return static_cast<uint8_t>(255 - occ);
 }
 
 float hash2d(int x, int z, uint32_t seed) noexcept {
@@ -578,8 +581,9 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                     static_cast<int16_t>(s->maxY()),
                     s->r(), s->g(), s->b(), 255u,
                     static_cast<uint8_t>((s->skyLight() << 4) | (s->blockLight() & 0x0Fu)),
-                    255u,
-                    s->flags()
+                    {255, 255, 255, 255},
+                    s->flags(),
+                    lookFor(s->r(), s->g(), s->b(), s->flags())
                 };
             }
             const int floorTop = opaqueGrid[idx].valid ? opaqueGrid[idx].maxY : kMinWorldY;
@@ -591,8 +595,9 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                         static_cast<int16_t>(sp.maxY()),
                         sp.r(), sp.g(), sp.b(), 255u,
                         static_cast<uint8_t>((sp.skyLight() << 4) | (sp.blockLight() & 0x0Fu)),
-                        255u,
-                        static_cast<uint8_t>(sp.flags() | kDataFlagFoliage)
+                        {255, 255, 255, 255},
+                        static_cast<uint8_t>(sp.flags() | kDataFlagFoliage),
+                        BlockLook::Leaves
                     };
                     hasFoliageLayer = true;
                     break;
@@ -608,8 +613,9 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                             static_cast<int16_t>(w->maxY()),
                             w->r(), w->g(), w->b(), 196u,
                             static_cast<uint8_t>((w->skyLight() << 4) | (w->blockLight() & 0x0Fu)),
-                            255u,
-                            0u
+                            {255, 255, 255, 255},
+                            0u,
+                            BlockLook::Water
                         };
                     }
                 }
@@ -652,52 +658,39 @@ LodSectionMesh TerrainSimplifier::buildMesh(
         }
     }
 
-    // Sun-lit directional slope hillshading + self-AO for crisp LLLayerRidge-style depth:
-    // flat planes (dhdx==0 && dhdz==0) keep 1.00x albedo so greedy meshing collapses 512 -> 2 tris.
-    // Quantize AO and distant LOD1+ RGB buckets so greedy meshing merges far larger rectangles.
-    const int hillStep = std::max(1, blockStepForLevel(self.pos.level));
-    const float spanScale = static_cast<float>(2 * hillStep);
-    const int lvlInt = static_cast<int>(self.pos.level);
-    const uint32_t aoBucket = (lvlInt <= 1) ? 32u : 64u;
-    const int qHill = (lvlInt <= 1) ? 8 : 12;
-    const int qSnap = (lvlInt == 0) ? 0 : ((lvlInt == 1) ? 8 : 12);
-    for (int x = 0; x < kSectionCells; ++x) {
-        for (int z = 0; z < kSectionCells; ++z) {
-            auto& cell = opaqueGrid[x * kSectionCells + z];
+    // Far rings round colours to coarse steps so greedy meshing can merge more.
+    const int lvl = static_cast<int>(self.pos.level);
+    if (const int snapStep = lvl == 0 ? 0 : (lvl == 1 ? 8 : 12); snapStep > 0) {
+        auto snapped = [&](uint8_t v) {
+            return static_cast<uint8_t>(std::min((v + snapStep / 2) / snapStep * snapStep, 255));
+        };
+        for (auto& cell : opaqueGrid) {
             if (!cell.valid) continue;
-            const uint8_t rawAo = computeCornerAo(opaqueGrid, x, z, cell.maxY);
-            cell.ao = static_cast<uint8_t>((rawAo / aoBucket) * aoBucket);
+            cell.r = snapped(cell.r), cell.g = snapped(cell.g), cell.b = snapped(cell.b);
+        }
+    }
 
-            bool hasL = false, hasR = false, hasU = false, hasD = false;
-            const int hL = neighborSurfaceY(opaqueGrid, neighbors, x - 1, z, false, hasL, hillStep);
-            const int hR = neighborSurfaceY(opaqueGrid, neighbors, x + 1, z, false, hasR, hillStep);
-            const int hU = neighborSurfaceY(opaqueGrid, neighbors, x, z - 1, false, hasU, hillStep);
-            const int hD = neighborSurfaceY(opaqueGrid, neighbors, x, z + 1, false, hasD, hillStep);
-            const int lVal = hasL ? hL : cell.maxY;
-            const int rVal = hasR ? hR : cell.maxY;
-            const int uVal = hasU ? hU : cell.maxY;
-            const int dVal = hasD ? hD : cell.maxY;
-            const int dhdxInt = rVal - lVal;
-            const int dhdzInt = dVal - uVal;
-            if (dhdxInt != 0 || dhdzInt != 0) {
-                const float gx = -static_cast<float>(dhdxInt) / spanScale;
-                const float gz = -static_cast<float>(dhdzInt) / spanScale;
-                const float invLen = 1.0f / std::sqrt(gx * gx + 1.0f + gz * gz);
-                // Sun vector normalized: warm golden directional sun (+0.52, +0.78, -0.35)
-                const float sunDot = (gx * 0.52f + 1.0f * 0.78f + gz * -0.35f) * invLen;
-                // Map sunDot relative to flat normal (0.78): +/-0.14 luminance & cool sky shadow fill.
-                const float shade = std::clamp(1.0f + (sunDot - 0.78f) * 0.36f, 0.82f, 1.08f);
-                const float blueShadow = (shade < 0.98f) ? ((0.98f - shade) * 14.0f) : 0.0f;
-                auto quant = [&](int v) -> uint8_t {
-                    return static_cast<uint8_t>((std::clamp(v, 0, 255) / qHill) * qHill);
+    // Soft corner shadows like the game's smooth lighting: a corner darkens when the columns
+    // touching it stand higher. The tops themselves keep their true colour.
+    const int hillStep = std::max(1, blockStepForLevel(self.pos.level));
+    if (static_cast<int>(self.pos.level) <= 2) {
+        for (int x = 0; x < kSectionCells; ++x) {
+            for (int z = 0; z < kSectionCells; ++z) {
+                auto& cell = opaqueGrid[x * kSectionCells + z];
+                if (!cell.valid) continue;
+                auto higher = [&](int nx, int nz) {
+                    const bool outX = nx < 0 || nx >= kSectionCells, outZ = nz < 0 || nz >= kSectionCells;
+                    if (outX && outZ) return 0;
+                    bool has = false;
+                    const int h = neighborSurfaceY(opaqueGrid, neighbors, nx, nz, false, has, hillStep);
+                    return (has && h > cell.maxY) ? 1 : 0;
                 };
-                cell.r = quant(static_cast<int>(std::lround(cell.r * shade)));
-                cell.g = quant(static_cast<int>(std::lround(cell.g * shade)));
-                cell.b = quant(static_cast<int>(std::lround(cell.b * shade + blueShadow)));
-            } else if (qSnap > 0) {
-                cell.r = static_cast<uint8_t>((cell.r / qSnap) * qSnap);
-                cell.g = static_cast<uint8_t>((cell.g / qSnap) * qSnap);
-                cell.b = static_cast<uint8_t>((cell.b / qSnap) * qSnap);
+                const int dx[4] = {-1, -1, 1, 1}, dz[4] = {-1, 1, 1, -1};
+                for (size_t c = 0; c < 4; ++c) {
+                    const int a = higher(x + dx[c], z), b = higher(x, z + dz[c]);
+                    const int occ = (a && b) ? 3 : a + b + higher(x + dx[c], z + dz[c]);
+                    cell.ao[c] = static_cast<uint8_t>(255 - occ * 38);
+                }
             }
         }
     }

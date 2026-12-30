@@ -181,6 +181,53 @@ struct Rgb {
     uint8_t r{104}, g{142}, b{74};
 };
 
+// The game's own grass and leaf tints per biome (colormap values).
+void biomeTint(int biomeId, Rgb& grass, Rgb& leaves) noexcept {
+    auto set = [&](uint32_t g, uint32_t l) {
+        grass = {static_cast<uint8_t>(g >> 16), static_cast<uint8_t>(g >> 8), static_cast<uint8_t>(g)};
+        leaves = {static_cast<uint8_t>(l >> 16), static_cast<uint8_t>(l >> 8), static_cast<uint8_t>(l)};
+    };
+    switch (biomeId) {
+        case plains: case sunflower_plains: case beach: set(0x91BD59, 0x77AB2F); break;
+        case forest: case flower_forest: case wooded_hills: set(0x79C05A, 0x59AE30); break;
+        case birch_forest: case birch_forest_hills: case tall_birch_forest: case tall_birch_hills:
+        case dappled_forest: set(0x88BB67, 0x6BA941); break;
+        case dark_forest: case dark_forest_hills: set(0x507A32, 0x59AE30); break;
+        case pale_garden: set(0x778272, 0x878D76); break;
+        case taiga: case taiga_hills: case taiga_mountains: case giant_spruce_taiga:
+        case giant_spruce_taiga_hills: set(0x86B783, 0x68A464); break;
+        case giant_tree_taiga: case giant_tree_taiga_hills: set(0x86B87F, 0x68A55F); break;
+        case snowy_taiga: case snowy_taiga_hills: case snowy_taiga_mountains: case grove:
+        case snowy_tundra: case snowy_mountains: case ice_spikes: case snowy_slopes:
+        case frozen_peaks: case jagged_peaks: set(0x80B497, 0x60A17B); break;
+        case swamp: case swamp_hills: set(0x6A7039, 0x6A7039); break;
+        case mangrove_swamp: set(0x6A7039, 0x8DB127); break;
+        case jungle: case jungle_hills: case modified_jungle: case bamboo_jungle:
+        case bamboo_jungle_hills: set(0x59C93C, 0x30BB0B); break;
+        case jungle_edge: case modified_jungle_edge: set(0x64C73F, 0x3EB80F); break;
+        case savanna: case savanna_plateau: case shattered_savanna: case shattered_savanna_plateau:
+        case desert: case desert_hills: case desert_lakes: set(0xBFB755, 0xAEA42A); break;
+        case badlands: case eroded_badlands: case badlands_plateau: case wooded_badlands_plateau:
+        case modified_badlands_plateau: case modified_wooded_badlands_plateau: set(0x90814D, 0x9E814D); break;
+        case mountains: case mountain_edge: case wooded_mountains: case gravelly_mountains:
+        case modified_gravelly_mountains: set(0x8AB689, 0x6DA36B); break;
+        case meadow: set(0x83BB6D, 0x63A948); break;
+        case cherry_grove: set(0xB6DB61, 0xB6DB61); break;
+        case stony_peaks: set(0x9ABE4B, 0x82AC1E); break;
+        case mushroom_fields: case mushroom_field_shore: set(0x55C93F, 0x2BBB0F); break;
+        default: set(0x8EB971, 0x71A74D); break;
+    }
+}
+
+bool isGreenTone(const Rgb& c) noexcept { return c.g > c.r && c.g > c.b; }
+
+// A tint times the average grey of the texture it colours.
+Rgb tinted(const Rgb& t, int grey) noexcept {
+    return {static_cast<uint8_t>(t.r * grey / 255), static_cast<uint8_t>(t.g * grey / 255),
+            static_cast<uint8_t>(t.b * grey / 255)};
+}
+constexpr int kGrassGrey = 147, kLeafGrey = 132;
+
 // Saturated Minecraft Bedrock-matched surface palette per real 1.21 biome ID.
 void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
                          Rgb& outRgb, bool& outFrozenWater, bool& outForest,
@@ -363,6 +410,13 @@ void biomeSurfacePalette(int biomeId, int y, uint32_t seedHash, int wx, int wz,
         default:
             outRgb = {124, 170, 72};
             break;
+    }
+
+    // Grassy ground takes the biome's real tint.
+    if (isGreenTone(outRgb) || biomeId == cherry_grove) {
+        Rgb grass{}, leaves{};
+        biomeTint(biomeId, grass, leaves);
+        outRgb = tinted(grass, kGrassGrey);
     }
 
     // Leave shoreline sand strictly to real beach and desert biomes so plains, forests,
@@ -901,6 +955,19 @@ inline TreeCrownSample sampleTreeCrown(
 
     if (densityPct <= 0) return out;
 
+    // Real leaf colours: biome tint, except the leaves that have their own.
+    const bool ownColour = biomeId == cherry_grove || (leafRgb.r > 180 && leafRgb.g > 190);
+    if (!ownColour) {
+        Rgb grass{}, leaves{};
+        biomeTint(biomeId, grass, leaves);
+        if (shape == 1) leaves = {0x61, 0x99, 0x61};  // spruce
+        if (biomeId == birch_forest || biomeId == birch_forest_hills || biomeId == tall_birch_forest ||
+            biomeId == tall_birch_hills) {
+            leaves = {0x80, 0xA7, 0x55};
+        }
+        leafRgb = tinted(leaves, kLeafGrey);
+    }
+
     constexpr int kCell = 7;
     const int baseCX = floorDivInt(wx, kCell);
     const int baseCZ = floorDivInt(wz, kCell);
@@ -1078,23 +1145,17 @@ void WorldGenLod::tintCapturedSection(LodSectionData& realSection) const noexcep
                     else if (swampW) { nr = 86; ng = 124; nb = 98; }
                     else if (cold) { nr = 48; ng = 110; nb = 186; }
                     else { nr = 52; ng = 138; nb = 224; }
-                } else if ((fl & kDataFlagFoliage) != 0) {
-                    // Preserve darker leaf canopy contrast while matching biome temperature/humidity.
-                    nr = static_cast<uint8_t>(std::clamp(static_cast<int>(biomeRgb.r * 0.80f), 0, 255));
-                    ng = static_cast<uint8_t>(std::clamp(static_cast<int>(biomeRgb.g * 0.84f), 0, 255));
-                    nb = static_cast<uint8_t>(std::clamp(static_cast<int>(biomeRgb.b * 0.78f), 0, 255));
                 } else {
-                    // Grass/moss: use biome palette unless it's pure snow/stone/sand/terracotta.
-                    if (!(biomeRgb.r > 210 && biomeRgb.g > 215 && biomeRgb.b > 220)) {
-                        nr = biomeRgb.r;
-                        ng = biomeRgb.g;
-                        nb = biomeRgb.b;
+                    Rgb grassTint{}, leafTint{};
+                    biomeTint(biomeId, grassTint, leafTint);
+                    if ((fl & kDataFlagFoliage) != 0) {
+                        const Rgb c = tinted(leafTint, kLeafGrey);
+                        nr = c.r, ng = c.g, nb = c.b;
+                    } else if (!(nr > 210 && ng > 215 && nb > 220)) {
+                        const Rgb c = tinted(grassTint, kGrassGrey);
+                        nr = c.r, ng = c.g, nb = c.b;
                     }
                 }
-                const float hMul = std::clamp(0.96f + static_cast<float>(sp.maxY() - 64) * 0.0014f, 0.90f, 1.10f);
-                nr = static_cast<uint8_t>(std::clamp(static_cast<int>(nr * hMul), 0, 255));
-                ng = static_cast<uint8_t>(std::clamp(static_cast<int>(ng * hMul), 0, 255));
-                nb = static_cast<uint8_t>(std::clamp(static_cast<int>(nb * hMul), 0, 255));
 
                 if (!sp.isWater()) pack::scaleTinted((fl & kDataFlagFoliage) != 0, nr, ng, nb);
 
@@ -1194,7 +1255,7 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
 
     // Crisp step-2 quantization at near rings (LOD0-1) and step-4 at far rings (LOD2-4)
     // preserves subtle biome & slope detail while still enabling strong greedy merging.
-    const int qStep = (pos.level == LodLevel::Lod0) ? 4 : (pos.level == LodLevel::Lod1 ? 8 : 16);
+    const int qStep = (pos.level == LodLevel::Lod0) ? 2 : 4;
 
     for (int x = 0; x < kSectionCells; ++x) {
         const int wx = baseX + x * step + step / 2;
@@ -1220,18 +1281,6 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
             int g = sg / count;
             int b = sb / count;
 
-            // Crisp 2x2 patch grain on LOD0 (gentle amplitude) keeps distant grass/stone textured
-            // closer to real blocks while greedy meshing still collapses flat plains efficiently.
-            int grain = 0;
-            if (pos.level == LodLevel::Lod0) {
-                const uint32_t gh = hashCoord(floorDivInt(wx, 2), floorDivInt(wz, 2), snap->seedHash ^ 0x7711u);
-                grain = static_cast<int>(gh % 7u) - 3;
-            }
-            const float hMul = std::clamp(0.96f + static_cast<float>(sc.y - 64) * 0.0014f, 0.90f, 1.10f);
-            r = static_cast<int>(r * hMul) + grain;
-            g = static_cast<int>(g * hMul) + grain;
-            b = static_cast<int>(b * hMul) + (grain / 2);
-
             const int dxH = std::abs(cellAt(cxGrid + 1, czGrid).y - cellAt(cxGrid - 1, czGrid).y);
             const int dzH = std::abs(cellAt(cxGrid, czGrid + 1).y - cellAt(cxGrid, czGrid - 1).y);
             const float slope = static_cast<float>(std::max(dxH, dzH)) / static_cast<float>(2 * step);
@@ -1256,24 +1305,7 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
                 surfaceFlags |= kDataFlagGrassSide;
             }
 
-            if (!sc.frozen && surfaceY >= 63 &&
-                sc.biome != badlands && sc.biome != eroded_badlands &&
-                sc.biome != snowy_slopes && sc.biome != frozen_peaks) {
-                if (slope >= 1.45f) {
-                    // Steep cliff band reveals stone instead of stretched green grass.
-                    r = (sandyBiome ? 210 : 122) + grain;
-                    g = (sandyBiome ? 190 : 126) + grain;
-                    b = (sandyBiome ? 136 : 126) + grain;
-                    surfaceFlags = sandyBiome ? kDataFlagSandCliff : 0;
-                    onCliff = true;
-                } else if (slope >= 0.85f) {
-                    r = (sandyBiome ? 206 : 112) + grain;
-                    g = (sandyBiome ? 186 : 108) + grain;
-                    b = (sandyBiome ? 132 : 76) + grain;
-                    surfaceFlags = sandyBiome ? kDataFlagSandCliff : 0;
-                    onCliff = true;
-                }
-            }
+            onCliff = slope >= 1.45f;  // no trees on a cliff face
 
             int canopyY = 0;
             bool hasCanopy = false;

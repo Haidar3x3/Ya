@@ -12,6 +12,21 @@
 
 namespace bedrock_lod {
 
+/// What the textured backend needs about one quad. With it, the colour calls that follow carry
+/// only the soft corner shadow of each vertex.
+struct QuadLook {
+    float albedo[3];  // unlit block colour, 0..1
+    float top[3];     // colour of the block's top (grass fringe on sides)
+    float light;      // face shade and sky / block light
+    float fog[3];
+    float fogT;
+    float topY;       // top edge in submitted vertex space
+    float height;     // blocks from top to bottom edge
+    int   step;       // block size of this detail level
+    int   face;
+    int   look;       // BlockLook
+};
+
 /// Function pointers resolved from libminecraftpe.so for RenderDragon world-pass drawing.
 struct TessellatorFns {
     void (*begin)(void* tessellator, void* debugCallback, int primitiveMode, int vertexCount, int noIndices){nullptr};
@@ -20,7 +35,7 @@ struct TessellatorFns {
     void (*renderMeshImmediately2)(void* screenContext, void* tessellator, void* material, char* renderData){nullptr};
 
     /// Optional: told each quad's base colour and face before its color() call.
-    void (*quadInfo)(void* tessellator, float r, float g, float b, int face, bool water){nullptr};  // colour 0..1
+    void (*quadInfo)(void* tessellator, const struct QuadLook& look){nullptr};
 
     bool isComplete() const noexcept {
         return begin && color && vertex && renderMeshImmediately2;
@@ -63,6 +78,11 @@ struct TessQuad {
     uint8_t flags{0};
     uint8_t faceDir{1};         // FaceDir (0..5) for O(1) CPU back-face culling
     bool isWater{false};
+    float mul{1.0f};                          // face shade and light already applied to r, g, b
+    float albedo[3]{1.0f, 1.0f, 1.0f};
+    float top[3]{1.0f, 1.0f, 1.0f};
+    std::array<float, 4> corner{1.0f, 1.0f, 1.0f, 1.0f};  // soft shadow per vertex
+    BlockLook look{BlockLook::Plain};
 };
 
 /// Dual-backend Mobile LOD Renderer:

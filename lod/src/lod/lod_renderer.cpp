@@ -334,10 +334,10 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             const float blockL = static_cast<float>(v0.light & 0x0Fu) / 15.0f;
             const float level  = std::max(skyL * skyBrightness, blockL);
             const float lightCurve = 0.24f + 0.76f * std::pow(0.82f, 15.0f * (1.0f - level));
-            const float ao = 0.58f + 0.42f * (static_cast<float>(v0.ao) / 255.0f);
+            auto corner = [](uint8_t ao) { return 0.45f + 0.55f * (static_cast<float>(ao) / 255.0f); };
             // Slightly dim skirts so any edge overlap recedes cleanly behind primary terrain.
             const float skirtDim = isSkirt ? 0.94f : 1.0f;
-            const float mul = shade * lightCurve * ao * skirtDim;
+            const float mul = shade * lightCurve * skirtDim;
 
             TessQuad q;
             q.pos[0] = {static_cast<float>(v0.x), static_cast<float>(v0.y), static_cast<float>(v0.z)};
@@ -373,6 +373,11 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             q.r = std::clamp((static_cast<float>(v0.r) / 255.0f) * mul, 0.0f, 1.0f);
             q.g = std::clamp((static_cast<float>(v0.g) / 255.0f) * mul, 0.0f, 1.0f);
             q.b = std::clamp((static_cast<float>(v0.b) / 255.0f) * mul, 0.0f, 1.0f);
+            q.mul = mul;
+            q.albedo[0] = v0.r / 255.0f, q.albedo[1] = v0.g / 255.0f, q.albedo[2] = v0.b / 255.0f;
+            q.top[0] = v0.topR / 255.0f, q.top[1] = v0.topG / 255.0f, q.top[2] = v0.topB / 255.0f;
+            q.corner = {corner(v0.ao), corner(v1.ao), corner(v2.ao), corner(v3.ao)};
+            q.look = static_cast<BlockLook>(v0.look);
             // RenderDragon SelectionBoxMaterial (0x1090) is opaque; keep alpha 1.0f.
             q.a = 1.0f;
             {
@@ -1114,35 +1119,54 @@ void LodRenderer::renderViaTessellator(
                 };
 
                 const float topLy = q.pos[0].y;
-                float texMul = doMicroTex ? q.texMul : 1.0f;
-                texMul *= static_cast<float>(config.lodBrightnessPercent) / 100.0f;
-                // Grass and leaf tints are far brighter than the real textures average out to.
-                const bool leafyGreen = !isWater && q.g > q.r * 1.1f && q.g > q.b * 1.2f;
-                if (leafyGreen) texMul *= 0.74f;
+                const float brightness = static_cast<float>(config.lodBrightnessPercent) / 100.0f;
+                const float texMul = (doMicroTex ? q.texMul : 1.0f) * brightness;
 
                 float cr = 0.0f, cg = 0.0f, cb = 0.0f;
-                applyVibranceAndFog(q.r, leafyGreen ? q.g * 0.89f : q.g, leafyGreen ? q.b * 1.08f : q.b,
-                                    fogT, texMul, cr, cg, cb);
+                applyVibranceAndFog(q.r, q.g, q.b, fogT, texMul, cr, cg, cb);
 
                 ensureOpen();
-                if (fns.quadInfo) fns.quadInfo(tessellator, q.r, q.g, q.b, static_cast<int>(q.faceDir), isWater);
-                fns.color(tessellator, cr, cg, cb, ca);
+                const bool textured = fns.quadInfo != nullptr;
+                auto sendLook = [&](int face, float topY, float height, float dim = 1.0f) {
+                    const QuadLook look{{q.albedo[0], q.albedo[1], q.albedo[2]},
+                                        {q.top[0], q.top[1], q.top[2]},
+                                        q.mul * skyScale * brightness * dim,
+                                        {view.fogColor.x, view.fogColor.y, view.fogColor.z},
+                                        fogT,
+                                        (item.relOrigin.y + topY + yBias) * kLodDepthPush,
+                                        height,
+                                        blockStepForLevel(item.sec->pos.level),
+                                        face,
+                                        static_cast<int>(q.look)};
+                    fns.quadInfo(tessellator, look);
+                };
+                if (textured) {
+                    sendLook(static_cast<int>(q.faceDir), std::max(q.pos[0].y, q.pos[1].y),
+                             std::fabs(q.pos[0].y - q.pos[1].y));
+                }
+                // Soft shadow goes on per vertex; the colour stays set until it changes.
+                auto shadeCorner = [&](int k) {
+                    const float s = q.corner[static_cast<size_t>(k)];
+                    if (k > 0 && s == q.corner[static_cast<size_t>(k - 1)]) return;
+                    if (textured) fns.color(tessellator, s, s, s, ca);
+                    else fns.color(tessellator, cr * s, cg * s, cb * s, ca);
+                };
             if (item.hasOverrideBounds) {
                 if (q.faceDir == 1) {
-                    emitVert(item.ovMinX, topLy, item.ovMinZ);
-                    emitVert(item.ovMinX, topLy, item.ovMaxZ);
-                    emitVert(item.ovMaxX, topLy, item.ovMaxZ);
-                    emitVert(item.ovMaxX, topLy, item.ovMinZ);
+                    shadeCorner(0); emitVert(item.ovMinX, topLy, item.ovMinZ);
+                    shadeCorner(1); emitVert(item.ovMinX, topLy, item.ovMaxZ);
+                    shadeCorner(2); emitVert(item.ovMaxX, topLy, item.ovMaxZ);
+                    shadeCorner(3); emitVert(item.ovMaxX, topLy, item.ovMinZ);
                 } else {
                     for (int k = 0; k < 4; ++k) {
                         const float lx = std::clamp(q.pos[k].x, item.ovMinX, item.ovMaxX);
                         const float lz = std::clamp(q.pos[k].z, item.ovMinZ, item.ovMaxZ);
-                        emitVert(lx, q.pos[k].y, lz);
+                        shadeCorner(k); emitVert(lx, q.pos[k].y, lz);
                     }
                 }
             } else {
                 for (int k = 0; k < 4; ++k) {
-                    emitVert(q.pos[k].x, q.pos[k].y, q.pos[k].z);
+                    shadeCorner(k); emitVert(q.pos[k].x, q.pos[k].y, q.pos[k].z);
                 }
             }
 
@@ -1167,8 +1191,12 @@ void LodRenderer::renderViaTessellator(
                 constexpr float kDrop = 12.0f;
                 auto wall = [&](float ax, float az, float cx2, float cz2) {
                     ensureOpen();
-                    if (fns.quadInfo) fns.quadInfo(tessellator, q.r, q.g, q.b, 2, false);
-                    fns.color(tessellator, cr * 0.8f, cg * 0.8f, cb * 0.8f, ca);
+                    if (textured) {
+                        sendLook(2, topLy, kDrop, 0.8f);
+                        fns.color(tessellator, 1.0f, 1.0f, 1.0f, ca);
+                    } else {
+                        fns.color(tessellator, cr * 0.8f, cg * 0.8f, cb * 0.8f, ca);
+                    }
                     // Both windings, so it is visible whichever way the material culls.
                     emitVert(ax, topLy, az);   emitVert(ax, topLy - kDrop, az);
                     emitVert(cx2, topLy - kDrop, cz2); emitVert(cx2, topLy, cz2);

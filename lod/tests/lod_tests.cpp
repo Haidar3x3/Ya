@@ -46,7 +46,7 @@ void check(bool cond, const char* name, const std::string& detail = {}) {
 }
 
 void testVertexAndDataPacking() {
-    check(sizeof(PackedLodVertex) == 16, "PackedLodVertex is 16 bytes aligned for ARM64 TBDR",
+    check(sizeof(PackedLodVertex) == 20, "PackedLodVertex is 20 bytes aligned for ARM64 TBDR",
           "sizeof=" + std::to_string(sizeof(PackedLodVertex)));
 
     const auto pt = FullDataPoint::make(98, 152, 68, -40, 108, BlockMaterialClass::OpaqueSolid, 7, 15, 3);
@@ -417,11 +417,11 @@ void testRenderDragonTessellatorAndBlocks() {
                             std::fabs(restoredRgba[1] - origRgba[1]) < 1e-5f &&
                             std::fabs(restoredRgba[2] - origRgba[2]) < 1e-5f;
 
-    check(mock.begins >= 1 && mock.lastMode == 1 && mock.flushes >= 1 && mock.verts == mock.colors * 4 &&
+    check(mock.begins >= 1 && mock.lastMode == 1 && mock.flushes >= 1 && mock.colors > 0 && mock.verts % 4 == 0 &&
           rs.submittedOpaqueTriangles > 0 && mock.firstX >= 190.0f &&
           mock.whiteDuringDraw && restoredOk,
           "RenderDragon Tessellator submits camera-relative QuadList batches and restores ShaderColor",
-          "quads=" + std::to_string(mock.colors) + ", flushes=" + std::to_string(mock.flushes) +
+          "quads=" + std::to_string(mock.verts / 4) + ", flushes=" + std::to_string(mock.flushes) +
           ", firstX=" + std::to_string(static_cast<int>(mock.firstX)));
 
     // Verify exact loaded-vanilla-chunk suppression prevents flat LOD overlapping real terrain.
@@ -782,11 +782,7 @@ void testV15VisualAndPerfUpgrades() {
 
     TessellatorFns fns{};
     fns.begin = [](void*, void*, int, int, int) {};
-    fns.color = [](void* t, float, float, float, float) {
-        auto* c = static_cast<CaptureTess*>(t);
-        c->curX = c->curY = c->curZ = 0.0f;
-        c->curIdx = 0;
-    };
+    fns.color = [](void*, float, float, float, float) {};
     fns.vertex = [](void* t, float x, float y, float z) {
         auto* c = static_cast<CaptureTess*>(t);
         c->curX += x; c->curY += y; c->curZ += z;
@@ -797,6 +793,8 @@ void testV15VisualAndPerfUpgrades() {
             if (cz < 0.0f) c->allPositiveZ = false;
             c->quadZ.push_back(cz);
             c->quadDist2.push_back(cx * cx + cy * cy + cz * cz);
+            c->curX = c->curY = c->curZ = 0.0f;
+            c->curIdx = 0;
         }
     };
     fns.renderMeshImmediately2 = [](void*, void*, void*, char*) {};
@@ -1611,16 +1609,15 @@ void test3lrCanopyHillshadeAndSnowSide() {
     }
     ridge.recomputeBounds();
     const auto ridgeMesh = TerrainSimplifier::buildMesh(ridge, {}, {});
-    uint8_t eastSlopeR = 0, westSlopeR = 255;
-    bool foundSnowSide = false;
+    bool shadowedCorner = false, openCorner = false, foundSnowSide = false;
     for (const auto& v : ridgeMesh.opaqueVertices) {
         const auto dir = static_cast<FaceDir>(v.flagsAndNormal & kVertNormalMask);
-        if (dir == FaceDir::Up && v.x == 4) eastSlopeR = std::max(eastSlopeR, v.r);
-        if (dir == FaceDir::Up && v.x == 12) westSlopeR = std::min(westSlopeR, v.r);
+        if (dir == FaceDir::Up && v.ao < 255) shadowedCorner = true;
+        if (dir == FaceDir::Up && v.ao == 255) openCorner = true;
         if (dir >= FaceDir::North && v.r >= 220 && v.b >= 230) foundSnowSide = true;
     }
-    check(westSlopeR > eastSlopeR && foundSnowSide,
-          "Sun-lit hillshading distinguishes opposite slopes and preserves crisp snowy side caps");
+    check(shadowedCorner && openCorner && foundSnowSide,
+          "Soft corner shadows darken steps and snowy side caps stay white");
 }
 
 void testV202GreyCubeWaterBudgetAndStitching() {

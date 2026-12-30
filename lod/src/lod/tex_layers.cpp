@@ -34,67 +34,65 @@ bool findBelow(const fs::path& dir, const std::string& name, pack::Image& img) {
     return false;
 }
 
-// Shrinks / grows the first frame to kSize and turns it into detail around 0.5.
-void putLayer(const pack::Image& img, uint8_t* dst) {
+// Copies the first frame to kSize. tinted: every texel takes the biome colour; grass_side marks
+// its own tinted texels with alpha, and holes in leaves read as shadow.
+void putLayer(const pack::Image& img, int layer, uint8_t* dst) {
     const int side = std::min(img.w, img.h);
-    double sum = 0, n = 0;
-    auto lum = [](const uint8_t* p) { return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]; };
-    for (int y = 0; y < side; ++y) {
-        for (int x = 0; x < side; ++x) {
-            const uint8_t* p = img.rgba.data() + (static_cast<size_t>(y) * img.w + x) * 4;
-            if (p[3] < 128) continue;
-            sum += lum(p);
-            n += 1;
-        }
-    }
-    const double avg = n > 0 ? std::max(sum / n, 1.0) : 128.0;
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
-            const uint8_t* p = img.rgba.data() +
-                (static_cast<size_t>(y * side / kSize) * img.w + x * side / kSize) * 4;
-            const double d = p[3] < 128 ? 0.6 : lum(p) / avg;  // holes in leaves read as shadow
-            const uint8_t v = static_cast<uint8_t>(std::clamp(d * 127.5, 0.0, 255.0));
+            const uint8_t* p = img.rgba.data() + (static_cast<size_t>(y * side / kSize) * img.w + x * side / kSize) * 4;
             uint8_t* o = dst + (y * kSize + x) * 4;
-            o[0] = o[1] = o[2] = v;
-            o[3] = 255;
+            o[0] = p[0], o[1] = p[1], o[2] = p[2];
+            o[3] = 0;
+            if (layer == GrassTop) o[3] = 255;
+            if (layer == GrassSide) o[3] = p[3] >= 128 ? 255 : 0;
+            if (layer == Leaves) {
+                o[3] = 255;
+                if (p[3] < 128) o[0] = o[1] = o[2] = 80;
+            }
         }
     }
 }
 
+// Flat stand-in in the block's usual colour when no image can be found.
 void noiseLayer(int layer, uint8_t* dst) {
+    static const uint8_t kBase[kLayers][3] = {{255, 255, 255}, {147, 147, 147}, {134, 96, 67},  {134, 96, 67},
+                                              {125, 125, 125}, {219, 207, 163}, {240, 246, 250}, {170, 151, 133},
+                                              {132, 132, 132}};
+    const bool tinted = layer == Flat || layer == GrassTop || layer == Leaves;
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
             uint32_t h = static_cast<uint32_t>((x / 2) * 374761393 + (y / 2) * 668265263 + layer * 2246822519u);
             h = (h ^ (h >> 13)) * 1274126177u;
-            const int v = 128 - 14 + static_cast<int>((h >> 16) % 29u);
+            const int grain = layer == Flat ? 0 : static_cast<int>((h >> 16) % 29u) - 14;
             uint8_t* o = dst + (y * kSize + x) * 4;
-            o[0] = o[1] = o[2] = static_cast<uint8_t>(v);
-            o[3] = 255;
+            for (int c = 0; c < 3; ++c) o[c] = static_cast<uint8_t>(std::clamp(kBase[layer][c] + grain, 0, 255));
+            o[3] = tinted ? 255 : 0;
         }
     }
 }
 
 } // namespace
 
-Layer layerFor(int r, int g, int b, int face, bool water) noexcept {
-    if (water) return Flat;
-    if (g > r * 11 / 10 && g > b * 12 / 10) return face == 1 ? Grass : Leaves;
-    if (r > 210 && g > 215 && b > 215) return Snow;
-    if (r > 175 && g > 160 && b < r - 30) return Sand;
-    const int spread = std::max({r, g, b}) - std::min({r, g, b});
-    if (spread < 22) return Stone;
-    if (r > g && g > b) return (face >= 2 && r < 95) ? Log : Dirt;
-    if (r > g * 13 / 10) return Leaves;  // red and orange canopies
-    return Stone;
+float tintedAverage(const std::vector<uint8_t>& layers, int layer) noexcept {
+    const size_t bytes = static_cast<size_t>(kSize) * kSize * 4;
+    double sum = 0, n = 0;
+    for (size_t i = bytes * static_cast<size_t>(layer); i < bytes * static_cast<size_t>(layer + 1); i += 4) {
+        if (layers[i + 3] < 128) continue;
+        sum += 0.299 * layers[i] + 0.587 * layers[i + 1] + 0.114 * layers[i + 2];
+        n += 1;
+    }
+    return n > 0 ? static_cast<float>(std::max(sum / n, 1.0) / 255.0) : 0.576f;
 }
 
 std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string& textureDir,
                                  std::string& report) {
     constexpr size_t kBytes = static_cast<size_t>(kSize) * kSize * 4;
-    std::vector<uint8_t> out(kBytes * kLayers, 128);
-    for (size_t i = 0; i < kBytes; i += 4) out[i + 3] = 255;
+    std::vector<uint8_t> out(kBytes * kLayers, 255);
+    noiseLayer(Flat, out.data());
 
-    static const char* const kNames[kLayers] = {"", "grass_top", "dirt", "stone", "sand", "snow", "leaves_oak", "log_oak"};
+    static const char* const kNames[kLayers] = {"",     "grass_top",         "grass_side", "dirt",      "stone",
+                                                "sand", "snow",              "grass_side_snowed", "leaves_oak"};
     const auto packs = worldDir.empty() ? std::vector<std::string>{} : pack::activePackDirs(worldDir);
     int fromCustom = 0, fromPack = 0, fromMod = 0, made = 0;
     for (int layer = 1; layer < kLayers; ++layer) {
@@ -118,7 +116,7 @@ std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string&
                 continue;
             }
         }
-        putLayer(img, target);
+        putLayer(img, layer, target);
     }
     report = "textures: " + std::to_string(fromCustom) + " custom, " + std::to_string(fromPack) + " from packs, " +
              std::to_string(fromMod) + " from the mod, " + std::to_string(made) + " plain noise (folder " +

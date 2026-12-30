@@ -8,14 +8,14 @@ namespace bedrock_lod::tex {
 
 constexpr int kSize = 32;  // every layer is kSize x kSize
 
-enum Layer : uint8_t { Flat = 0, Grass, Dirt, Stone, Sand, Snow, Leaves, Log, kLayers };
+enum Layer : uint8_t { Flat = 0, GrassTop, GrassSide, Dirt, Stone, Sand, Snow, SnowSide, Leaves, kLayers };
 
-/// Picks a texture from a quad's own colour. face: 1 = top, 0 = bottom, 2..5 = sides.
-Layer layerFor(int r, int g, int b, int face, bool water) noexcept;
-
-/// Builds all layers as brightness detail around 0.5, so the quad's colour is kept:
-/// final = colour * texel * 2. Sources, first wins: textureDir/custom, active packs, textureDir, noise.
+/// Builds all layers with the textures' real colours. Alpha marks the grey texels that take the
+/// biome tint (grass and leaves). Sources, first wins: textureDir/custom, active packs, textureDir, noise.
 std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string& textureDir,
                                  std::string& report);
+
+/// Average brightness (0..1) of a layer's tinted texels.
+float tintedAverage(const std::vector<uint8_t>& layers, int layer) noexcept;
 
 } // namespace bedrock_lod::tex

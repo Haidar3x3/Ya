@@ -272,7 +272,7 @@ bool BedrockLodMod::load() {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
     }
 
-    // Cached far terrain from before 2.11.0 has the old estimated heights.
+    // Cached far terrain from before 2.12.0 has the old estimated heights.
     const std::string terrainStamp = mDataDir + "/terrain_v2.stamp";
     if (!std::filesystem::exists(terrainStamp, ec)) {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
@@ -348,7 +348,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.11.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.12.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -686,7 +686,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.11.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
+        .description("v2.12.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
