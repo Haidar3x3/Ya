@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.10.1 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.11.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ set(LOD_CORE_SOURCES
     src/lod/lod_data.cpp
     src/lod/chunk_cache.cpp
     src/lod/worldgen_lod.cpp
+    src/lod/terrain_density.cpp
     src/lod/seed_scanner.cpp
     src/lod/seed_probe.cpp
     src/lod/terrain_simplifier.cpp

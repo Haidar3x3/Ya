@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "bedrock_lod/terrain_density.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/chunk_cache.hpp"
 #include "bedrock_lod/config.hpp"
@@ -1145,7 +1146,7 @@ void testV17Upgrades() {
           "1D vertical greedy cliff meshing slashes cliff triangle count",
           std::to_string(rMesh.opaqueTriangleCount()) + " -> " + std::to_string(gMesh.opaqueTriangleCount()));
 
-    // 5. RealBorderAnchor stitching lifts nearby generated terrain and clears cleanly
+    // 5. Heights are the game's own, so a nearby real chunk must not drag them away
     WorldGenLod wg(424242LL, 1);
     const SectionPos nearPos{LodLevel::Lod0, 0, 0};
     const auto baseGen = wg.generateSection(nearPos, 1, true);
@@ -1170,8 +1171,8 @@ void testV17Upgrades() {
     wg.clearRealAnchors();
     const auto clearedGen = wg.generateSection({LodLevel::Lod0, 1, 0}, 1, true);
     const int clrY = clearedGen.at(2, 8).spans.front().maxY();
-    check(ancY > rawY && clrY == rawY,
-          "RealBorderAnchor smoothly stitches adjacent generated heights and resets on clearRealAnchors",
+    check(ancY == rawY && clrY == rawY,
+          "Real chunks never bend the generated terrain heights",
           "raw=" + std::to_string(rawY) + " anchored=" + std::to_string(ancY) + " cleared=" + std::to_string(clrY));
 }
 
@@ -2863,7 +2864,29 @@ void testV270MaskAndGreyFixes() {
 
 } // namespace
 
+void testVanillaTerrainHeights() {
+    // Surface Y read from real Java chunk dumps (Pumpkin-MC test assets, noise stage).
+    struct Sample { uint64_t seed; int x, z, y; };
+    const Sample samples[] = {
+        {0, 0, 0, 55}, {0, 5, 11, 62}, {0, 9, 2, 58},
+        {0, -9520, 8704, 83}, {0, -9515, 8715, 78}, {0, -9505, 8719, 71}, {0, -9511, 8706, 79},
+        {13579, -96, 176, 63}, {13579, -91, 187, 63},
+    };
+    int wrong = 0;
+    std::string detail;
+    for (const auto& s : samples) {
+        const TerrainDensity terrain(s.seed);
+        const int y = terrain.surfaceY(s.x, s.z);
+        if (y != s.y) {
+            ++wrong;
+            detail += std::to_string(s.x) + "," + std::to_string(s.z) + " got " + std::to_string(y) + " want " + std::to_string(s.y) + "; ";
+        }
+    }
+    check(wrong == 0, "Terrain heights match real Minecraft chunks", detail);
+}
+
 int main() {
+    testVanillaTerrainHeights();
     std::cout << "=== BedrockLOD Standalone Unit Test & Benchmark Suite ===\n";
     testVertexAndDataPacking();
     testGreedyMeshingAndSkirts();

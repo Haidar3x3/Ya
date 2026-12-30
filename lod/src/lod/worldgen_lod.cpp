@@ -1,4 +1,5 @@
 #include "bedrock_lod/pack_colors.hpp"
+#include "bedrock_lod/terrain_density.hpp"
 #include "bedrock_lod/worldgen_lod.hpp"
 
 #include <algorithm>
@@ -377,12 +378,14 @@ struct ClimateSnapshot {
     {
         initBiomeNoise(&bn, MC_26_4);
         setBiomeSeed(&bn, static_cast<uint64_t>(seedIn), 0);
+        terrain = std::make_unique<TerrainDensity>(static_cast<uint64_t>(seedIn));
     }
 
     int64_t    seed{0};
     int32_t    generatorType{1};
     uint32_t   seedHash{0};
     BiomeNoise bn{};
+    std::unique_ptr<TerrainDensity> terrain;
 };
 
 } // namespace
@@ -727,28 +730,8 @@ inline void evalColumnFromClimate(
     const float d = bilerp(NP_DEPTH);
     const float w = bilerp(NP_WEIRDNESS);
 
-    // Cubiomes NP_DEPTH encodes Minecraft 1.21's exact Overworld offset spline
-    // (d * 128.0 = 63.52 + offset * 128.0 at y=0). Keep synthetic detail mild so
-    // distant coastlines, valleys, and peaks match natural Bedrock generation closely.
-    float yFloat = d * 128.0f;
-
-    const float pv = -3.0f * (std::fabs(std::fabs(w) - 0.6666667f) - 0.33333334f);
-    const float hillFactor = std::clamp((0.30f - e) * 1.15f, 0.0f, 1.0f);
-    const float fwx = static_cast<float>(wx);
-    const float fwz = static_cast<float>(wz);
-    const float ridge      = 1.0f - std::fabs(fbm2D(fwx * 0.017f, fwz * 0.017f, snap.seedHash ^ 0x41B2u, 2) * 2.0f - 1.0f);
-    const float fineRelief = valueNoise2D(fwx * 0.065f, fwz * 0.065f, snap.seedHash ^ 0xC3A1u) - 0.50f;
-
-    if (c > -0.18f) {
-        yFloat += fineRelief * (0.9f + hillFactor * 1.1f);
-        if (pv > 0.30f && e < -0.22f) {
-            yFloat += (pv - 0.30f) * hillFactor * (3.2f * ridge);
-        }
-    } else {
-        yFloat += fineRelief * 0.9f;
-    }
-
-    int surfaceY = std::clamp(static_cast<int>(std::lround(yFloat)), 12, 256);
+    // The height comes from the game's own density functions, not from the biome noise.
+    const int surfaceY = std::clamp(snap.terrain->surfaceY(wx, wz), -60, 256);
 
     const float surfaceDepth = d - static_cast<float>(surfaceY) / 128.0f;
     int64_t npSurface[6] = {
@@ -761,10 +744,6 @@ inline void evalColumnFromClimate(
     };
     outBiomeId = climateToBiome(MC_26_4, reinterpret_cast<const uint64_t*>(npSurface), nullptr);
 
-    // Keep carved rivers gently underwater without exaggerating trenches.
-    if ((outBiomeId == river || outBiomeId == frozen_river) && surfaceY >= 61 && surfaceY <= 63) {
-        surfaceY = 60;
-    }
     outSurfaceY = surfaceY;
     biomeSurfacePalette(outBiomeId, surfaceY, snap.seedHash, wx, wz, outRgb, outFrozenWater, outForest, c);
 }
@@ -1136,9 +1115,9 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
     auto snap = mImpl->current();
     if (!snap) return section;
 
-    const auto anchors = (enableBorderStitching && snap->generatorType != 2)
-        ? mImpl->copyAnchors()
-        : std::vector<RealBorderAnchor>{};
+    // Heights are the game's own, so they are no longer nudged toward nearby real chunks.
+    (void)enableBorderStitching;
+    const auto anchors = std::vector<RealBorderAnchor>{};
 
     const int step = blockStepForLevel(pos.level);
     const int baseX = pos.worldMinX();
@@ -1168,7 +1147,7 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
         return b == jagged_peaks || b == frozen_peaks || b == snowy_slopes ||
                b == stony_peaks || b == grove || b == mountains || b == wooded_mountains;
     };
-    const bool peakPreserve = (pos.level >= LodLevel::Lod2 && snap->generatorType != 2 && step >= 4);
+    const bool peakPreserve = false;  // inflated mountains
     const int subOff = step / 4;
     for (int gx = 0; gx < gridW; ++gx) {
         const int cellMinX = baseX + (gx - samplePad) * step;
@@ -1379,7 +1358,7 @@ void WorldGenLod::sampleNeighborBorders(
     if (!needNorth && !needSouth && !needWest && !needEast) return;
     auto snap = mImpl->current();
     if (!snap) return;
-    const auto anchors = (snap->generatorType != 2) ? mImpl->copyAnchors() : std::vector<RealBorderAnchor>{};
+    const auto anchors = std::vector<RealBorderAnchor>{};
 
     const int step = blockStepForLevel(pos.level);
     const int baseX = pos.worldMinX();
