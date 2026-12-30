@@ -1,0 +1,8 @@
+{
+  "type": "preload-native",
+  "name": "Fast Cushion",
+  "author": "Haidar3x3",
+  "version": "0.1.0",
+  "entry": "libfast_cushion.so",
+  "minecraft_versions": ["1.26.70.3", "1.26.70.03", "1.26.70"]
+}
