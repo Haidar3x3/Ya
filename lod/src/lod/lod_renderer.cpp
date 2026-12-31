@@ -1010,13 +1010,7 @@ void LodRenderer::renderViaTessellator(
     mOpaqueDrawQueue.clear();
     mOpaqueSlices.clear();
     if (opaqueBudget > 0 && !opaqueSections.empty()) {
-        size_t consumed = 0;
-        collectPassQuads(opaqueSections, opaqueBudget, mOpaqueDrawQueue, mOpaqueSlices, false, &consumed);
-        // Out of quads: no water beyond the farthest land drawn, or lone ocean floats on the horizon.
-        if (mOpaqueDrawQueue.size() >= opaqueBudget && consumed > 0) {
-            const float reach = opaqueSections[consumed - 1].dist;
-            std::erase_if(mWaterSlices, [reach](const SectionSlice& slice) { return slice.dist > reach; });
-        }
+        collectPassQuads(opaqueSections, opaqueBudget, mOpaqueDrawQueue, mOpaqueSlices, false);
     }
 
     if (mOpaqueDrawQueue.empty() && mWaterDrawQueue.empty()) {
