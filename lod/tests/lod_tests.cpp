@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include "bedrock_lod/lod_manager.hpp"
+#include "bedrock_lod/seed_probe.hpp"
 #include "bedrock_lod/rebuild_gate.hpp"
 #include "bedrock_lod/terrain_density.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
@@ -44,6 +46,56 @@ void check(bool cond, const char* name, const std::string& detail = {}) {
         if (!detail.empty()) std::cerr << " — " << detail;
         std::cerr << "\n";
     }
+}
+
+void testSeedFromMemory() {
+    namespace sp = bedrock_lod::seedprobe;
+    static const char kLevelType[] = "11ServerLevel", kDataType[] = "16PrimaryLevelData";
+    static uint64_t levelInfo[2], dataInfo[2], levelTable[104], dataTable[72];
+    levelInfo[1] = reinterpret_cast<uint64_t>(kLevelType);
+    dataInfo[1] = reinterpret_cast<uint64_t>(kDataType);
+    levelTable[0] = reinterpret_cast<uint64_t>(levelInfo);
+    dataTable[0] = reinterpret_cast<uint64_t>(dataInfo);
+    sp::Image image;
+    for (auto* t : {levelTable, dataTable}) {
+        const auto at = reinterpret_cast<uintptr_t>(t);
+        image.all.emplace_back(at, at + sizeof(levelTable) / (t == levelTable ? 1 : 2));
+    }
+    const int64_t seed = -6979065894041907445LL;
+    static std::vector<uint64_t> data(0x400, 0), level(0x700, 0), player(0x200, 0);
+    data[0] = reinterpret_cast<uint64_t>(dataTable + 1);
+    data[20] = static_cast<uint64_t>(seed);
+    data[40] = static_cast<uint64_t>(seed);
+    const std::string name = "My Realm";
+    std::memcpy(&data[30], &name, sizeof(std::string) < 24 ? sizeof(std::string) : 24);
+    level[0] = reinterpret_cast<uint64_t>(levelTable + 1);
+    level[10] = reinterpret_cast<uint64_t>(data.data());
+    player[62] = reinterpret_cast<uint64_t>(level.data());
+    const auto root = reinterpret_cast<uintptr_t>(player.data());
+
+    std::string type;
+    const uintptr_t found = sp::findLevel(root, image, &type);
+    check(found == reinterpret_cast<uintptr_t>(level.data()) && type == kLevelType,
+          "Level object is found from the player by its type name");
+    const auto paths = sp::find(root, found, seed);
+    check(!paths.empty() && sp::read(root, found, paths) == seed, "Learnt seed paths read the seed back", std::to_string(paths.size()) + " " + std::to_string(sp::read(root, found, paths).value_or(0)));
+    check(sp::guess(found, image) == seed, "Seed is read from LevelData without a learnt path");
+#if !defined(_LIBCPP_VERSION)
+    // The host's std::string is not the game's, so lay one out the libc++ way.
+    uint8_t raw[24]{};
+    raw[0] = static_cast<uint8_t>(name.size() << 1);
+    std::memcpy(raw + 1, name.data(), name.size());
+    std::memcpy(&data[30], raw, sizeof(raw));
+#endif
+    const auto texts = sp::findText(root, found, name);
+    check(!texts.empty() && sp::readText(root, found, texts) == name, "World name is read back from memory");
+    const std::string file = (std::filesystem::temp_directory_path() / "lod_seed_paths.txt").string();
+    sp::save(file, paths);
+    check(sp::read(root, found, sp::load(file)) == seed && !sp::read(1, 0, paths),
+          "Seed paths survive saving, and bad pointers give nothing");
+    check(LodManager::cacheFolderName("\xC2\xA7" "aMy World!/..", -5) == "My_World_seed-5" &&
+              LodManager::cacheFolderName("", 7) == "world_seed7",
+          "Cache folders are named after the world and seed");
 }
 
 void testRebuildGate() {
@@ -2900,6 +2952,7 @@ int main() {
     testVanillaTerrainHeights();
     std::cout << "=== BedrockLOD Standalone Unit Test & Benchmark Suite ===\n";
     testRebuildGate();
+    testSeedFromMemory();
     testVertexAndDataPacking();
     testGreedyMeshingAndSkirts();
     testHierarchicalDownsamplingAndWater();

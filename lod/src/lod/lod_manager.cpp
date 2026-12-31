@@ -1,6 +1,7 @@
 #include "bedrock_lod/lod_manager.hpp"
 #include "bedrock_lod/platform_android.hpp"
 
+#include <cctype>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -60,7 +61,8 @@ void LodManager::setDataDir(const std::string& dataDir) {
     if (!dataDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(dataDir + "/lod_cache", ec);
-        mCache.setDiskCacheDir(dataDir + "/lod_cache", enableDisk);
+        mCacheRoot = dataDir + "/lod_cache";
+        mCache.setDiskCacheDir(mCacheRoot, enableDisk);
     }
 }
 
@@ -187,15 +189,34 @@ void LodManager::propagateParentsLocked(const SectionPos& childPos, const Vec3d&
     }
 }
 
-void LodManager::useDiskCache(bool use) {
+bool LodManager::useCacheFolder(const std::string& folder) {
+    if (folder == mCacheFolder) return false;
     bool wanted = false;
     {
         std::lock_guard<std::mutex> lock(mConfigMutex);
         wanted = mConfig.enableDiskCache;
     }
-    mCache.enableDisk(use && wanted);
+    mCacheFolder = folder;
+    const bool on = wanted && !folder.empty() && !mCacheRoot.empty();
+    mCache.setDiskCacheDir(on ? mCacheRoot + "/" + folder : std::string{}, on);
     mCache.clear();
     resetGeneratedSections();
+    return true;
+}
+
+std::string LodManager::cacheFolderName(const std::string& worldName, int64_t seed) {
+    std::string name;
+    for (size_t i = 0; i < worldName.size() && name.size() < 40; ++i) {
+        const auto c = static_cast<unsigned char>(worldName[i]);
+        if (c == 0xC2 && i + 2 < worldName.size() && static_cast<unsigned char>(worldName[i + 1]) == 0xA7) {
+            i += 2;  // Minecraft colour code
+        } else if (c >= 0x80 || std::isalnum(c) || c == '-' || c == '_') {
+            name += static_cast<char>(c);
+        } else if (c == ' ' && !name.empty() && name.back() != '_') {
+            name += '_';
+        }
+    }
+    return (name.empty() ? std::string("world") : name) + "_seed" + std::to_string(seed);
 }
 
 void LodManager::setWorldSeed(int64_t seed, int32_t generatorType) {

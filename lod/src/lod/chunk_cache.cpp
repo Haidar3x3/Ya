@@ -310,6 +310,7 @@ void ChunkCache::evictIfNeededLocked() {
 
 std::string ChunkCache::diskPathFor(const SectionPos& pos) const {
     std::ostringstream ss;
+    std::lock_guard<std::mutex> lock(mMutex);  // the folder changes with the world
     ss << mDiskDir << "/L" << static_cast<int>(pos.level)
        << "_x" << pos.x << "_z" << pos.z << ".blod";
     return ss.str();

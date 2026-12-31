@@ -281,6 +281,10 @@ bool BedrockLodMod::load() {
         std::ofstream(terrainStamp) << "3\n";
     }
 
+    for (const auto& entry : std::filesystem::directory_iterator(mDataDir + "/lod_cache", ec)) {
+        if (entry.path().extension() == ".blod") std::filesystem::remove(entry.path(), ec);
+    }
+
     gUserSettingsPath = mDataDir + "/user_settings.json";
     for (const auto& worlds : candidateMinecraftWorldsDirs(mConfigDir, mDataDir)) {
         if (std::filesystem::is_directory(worlds, ec)) {
@@ -336,6 +340,7 @@ bool BedrockLodMod::load() {
     mManager  = std::make_unique<LodManager>(mConfig);
     mRenderer = std::make_unique<LodRenderer>();
     mManager->setDataDir(mDataDir);
+    mManager->useCacheFolder(mCacheFolder = {});  // until the world is known
     mManager->setSectionEvictCallback([this](const SectionPos& p) {
         if (mRenderer) mRenderer->removeSection(p);
     });
@@ -349,7 +354,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.13.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.14.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -373,11 +378,14 @@ void BedrockLodMod::setRemoteWorld(bool remote) {
     if (remote == mRemoteWorld || !mManager) return;
     mRemoteWorld = remote;
     mServerSeed.reset();
+    mServerName.reset();
+    mGuessedLevel = 0;
+    mProbedWorld.clear();
     stopSaveScan();
     mLastSaveScanMs = 0.0;
     mManager->updateConfig(effectiveConfig());
-    // Saved LOD belongs to a local world: keep it out of a Realm, and the Realm out of it.
-    mManager->useDiskCache(!remote);
+    // Every world has its own folder; it is chosen again once this one is known.
+    mManager->useCacheFolder(mCacheFolder = {});
     BedrockHooks::resetCapturedHistory();
     refreshWorldSeed(false);
     BedrockHooks::instance().appendDiagLog(remote
@@ -386,34 +394,94 @@ void BedrockLodMod::setRemoteWorld(bool remote) {
 }
 
 void BedrockLodMod::updateSeedProbe(const std::string& worldDir) {
-    const std::string file = mDataDir + "/seed_path.txt";
+    const std::string seedFile = mDataDir + "/seed_path.txt";
+    const std::string nameFile = mDataDir + "/name_path.txt";
+    const auto log = [](const std::string& line) { BedrockHooks::instance().appendDiagLog(line); };
     if (mSeedProbe.valid()) {
         if (mSeedProbe.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-        const auto paths = mSeedProbe.get();
-        if (!paths.empty()) seedprobe::save(file, paths);
-        BedrockHooks::instance().appendDiagLog("[seed] places holding this world's seed: " + std::to_string(paths.size()));
+        const SeedLearning learnt = mSeedProbe.get();
+        if (!learnt.seed.empty()) seedprobe::save(seedFile, learnt.seed);
+        if (!learnt.name.empty()) seedprobe::save(nameFile, learnt.name);
+        log("[seed] places holding this world's seed: " + std::to_string(learnt.seed.size()) +
+            ", its name: " + std::to_string(learnt.name.size()));
     }
     const uintptr_t player = BedrockHooks::localPlayer();
     if (!player) return;
+    const auto image = seedprobe::Image::game();
+    std::string type;
+    const uintptr_t level = seedprobe::findLevel(player, image, &type);
     if (!worldDir.empty()) {
-        // A local world: learn where the game keeps the seed.
-        if (worldDir == mProbedWorld) return;
+        // A local world: learn where the game keeps the seed and the name.
+        if (worldDir != mProbedWorld) mProbedWorld = worldDir, mProbeTries = 0;
+        std::error_code ec;
+        if (mProbeTries >= 3 || (mProbeTries > 0 && std::filesystem::exists(seedFile, ec) &&
+                                 !seedprobe::load(seedFile).empty())) {
+            return;
+        }
         BedrockLevelDatInfo info{};
         if (!readBedrockLevelDatFile(worldDir + "/level.dat", info)) return;
-        mProbedWorld = worldDir;
-        if (info.seed <= 0xFFFF && info.seed >= -0xFFFF) return;  // too common a number to search for
-        mSeedProbe = std::async(std::launch::async,
-                                [player, seed = info.seed] { return seedprobe::find(player, seed); });
-    } else if (mRemoteWorld) {
-        const auto paths = seedprobe::load(file);
-        if (paths.empty()) return;
-        const auto seed = seedprobe::read(player, paths);
-        if (!seed || seed == mServerSeed) return;  // checked again in case they switched servers
-        mServerSeed = seed;
-        BedrockHooks::instance().appendDiagLog("[seed] the server sent seed " + std::to_string(*mServerSeed));
-        mManager->updateConfig(effectiveConfig());
-        refreshWorldSeed(false);
+        ++mProbeTries;
+        log("[seed] looking in memory, level object: " + (level ? type : std::string("not found")));
+        mSeedProbe = std::async(std::launch::async, [player, level, info] {
+            SeedLearning learnt;
+            // Small numbers are too common to search for.
+            if (info.seed > 0xFFFF || info.seed < -0xFFFF) learnt.seed = seedprobe::find(player, level, info.seed);
+            learnt.name = seedprobe::findText(player, level, info.levelName);
+            return learnt;
+        });
+        return;
     }
+    if (!mRemoteWorld) return;
+    mServerName = seedprobe::readText(player, level, seedprobe::load(nameFile));
+    const auto paths = seedprobe::load(seedFile);
+    auto seed = seedprobe::read(player, level, paths);
+    const char* how = "learnt path";
+    if (!seed) {
+        if (mServerSeed && level == mGuessedLevel) return;  // keep the first guess for this world
+        seed = seedprobe::guess(level, image);
+        how = "guessed from game memory";
+        mGuessedLevel = level;
+    }
+    const std::string report = seed ? "[seed] server seed " + std::to_string(*seed) + " (" + how + ")"
+                                    : "[seed] no server seed: level object " + (level ? type : std::string("not found")) +
+                                          ", learnt paths " + std::to_string(paths.size());
+    if (report != mSeedReport) log(mSeedReport = report);
+    if (!seed || seed == mServerSeed) return;  // checked again in case they switched servers
+    mServerSeed = seed;
+    mManager->updateConfig(effectiveConfig());
+    refreshWorldSeed(false);
+}
+
+// lod_cache/<world name>_seed<seed>/ with an info.txt, so saved LOD can be told apart.
+void BedrockLodMod::updateCacheFolder(const std::string& worldDir) {
+    std::string name, folder;
+    int64_t seed = 0;
+    BedrockLevelDatInfo info{};
+    if (!worldDir.empty() && readBedrockLevelDatFile(worldDir + "/level.dat", info)) {
+        name = info.levelName;
+        seed = mManager->worldSeed();
+        folder = LodManager::cacheFolderName(name, seed);
+    } else if (worldDir.empty() && mRemoteWorld && mManager->worldSeed() != 0) {
+        name = mServerName.value_or("server");
+        seed = mManager->worldSeed();
+        folder = LodManager::cacheFolderName(name, seed);
+    }
+    if (folder.empty() && !worldDir.empty()) return;  // level.dat busy: keep what we have
+    if (folder == mCacheFolder) return;
+    mCacheFolder = folder;
+    stopSaveScan();
+    mManager->useCacheFolder(folder);
+    mLastSaveScanMs = 0.0;
+    BedrockHooks::resetCapturedHistory();
+    if (folder.empty()) return;
+    const std::string dir = mDataDir + "/lod_cache/" + folder;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream(dir + "/info.txt") << "world: " << name << "\nseed: " << seed
+                                     << "\ntype: " << (worldDir.empty() ? "Realm or server" : "local world")
+                                     << "\nfolder: " << (worldDir.empty() ? std::string("-") : worldDir)
+                                     << "\nlast played (unix time): " << std::time(nullptr) << "\n";
+    BedrockHooks::instance().appendDiagLog("[cache] saving LOD in " + dir);
 }
 
 void BedrockLodMod::refreshWorldSeed(bool forceLog) {
@@ -687,7 +755,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.13.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
+        .description("v2.14.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -1034,6 +1102,7 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
         if (mNoLocalWorldChecks >= 2) setRemoteWorld(true);
         else if (!worldDir.empty()) setRemoteWorld(false);
         updateSeedProbe(worldDir);
+        updateCacheFolder(worldDir);
         if (!worldDir.empty()) {
             const std::string sig = pack::signature(worldDir);
             if (sig != mPackSignature || worldDir != mPackWorldDir) {

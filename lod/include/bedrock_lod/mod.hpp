@@ -19,6 +19,10 @@
 
 namespace bedrock_lod {
 
+struct SeedLearning {
+    std::vector<seedprobe::Path> seed, name;
+};
+
 class BedrockLodMod {
 public:
     static BedrockLodMod& instance();
@@ -54,6 +58,7 @@ private:
     void stopSeedCrackAsync();
     void setRemoteWorld(bool remote);
     void updateSeedProbe(const std::string& worldDir);
+    void updateCacheFolder(const std::string& worldDir);
     LodConfig effectiveConfig() const;
     void registerModMenu();
     void unregisterModMenu();
@@ -90,7 +95,12 @@ private:
     int                           mNoLocalWorldChecks{0};
     std::optional<int64_t>        mServerSeed;            // read from memory on a Realm
     std::string                   mProbedWorld;           // local world the seed path was learnt from
-    std::future<std::vector<seedprobe::Path>> mSeedProbe;
+    std::future<SeedLearning>     mSeedProbe;
+    int                           mProbeTries{0};
+    std::optional<std::string>    mServerName;            // read from memory on a Realm
+    uintptr_t                     mGuessedLevel{0};
+    std::string                   mCacheFolder{"\x01"};  // chosen once the world is known
+    std::string                   mSeedReport;            // last line written about the Realm seed
     bool                          mEnabled{false};
 };
 

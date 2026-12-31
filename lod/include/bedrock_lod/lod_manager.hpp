@@ -39,7 +39,11 @@ public:
     void updateConfig(const LodConfig& config);
     void setDataDir(const std::string& dataDir);
     /// Turns saved LOD off (Realms) or back on, and drops everything held in memory.
-    void useDiskCache(bool use);
+    /// Saves and loads LOD in lod_cache/<folder>; an empty name switches the disk off.
+    /// Returns true when the folder changed, which also drops the LOD held in memory.
+    bool useCacheFolder(const std::string& folder);
+    /// Folder name that identifies a world: "<name>_seed<seed>".
+    static std::string cacheFolderName(const std::string& worldName, int64_t seed);
 
     void setMeshReadyCallback(MeshReadyCallback cb);
     void setSectionEvictCallback(SectionEvictCallback cb);
@@ -79,6 +83,8 @@ public:
     const ChunkCache& cache() const noexcept { return mCache; }
 
 private:
+    std::string mCacheRoot;
+    std::string mCacheFolder{"\x01"}; ///< not chosen yet
     struct BuildJob {
         SectionPos pos;
         double     priorityDist2{0.0};
