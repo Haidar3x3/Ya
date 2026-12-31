@@ -2556,11 +2556,16 @@ void testV240WaterBudgetLandReachAndHookGuard() {
     RuntimeStats stats{};
     r.renderViaTessellator(rv, bCfg, fakeSc.data(), &fakeMat, &fakeMat, fns, stats);
     const uint64_t totalSubmittedQuads = (stats.submittedOpaqueTriangles + stats.submittedWaterTriangles) / 2;
-    check(sMaxOpaqueX < 320.0f && totalSubmittedQuads == 2000 && stats.submittedWaterTriangles > 0,
-          "Unused water budget is reclaimed into contiguous nearest-first land without jumping to a disconnected far ring",
-          "maxOpaqueX=" + std::to_string(static_cast<int>(sMaxOpaqueX)) +
-          " totalQuads=" + std::to_string(totalSubmittedQuads) +
-          " waterTris=" + std::to_string(stats.submittedWaterTriangles));
+    check(sMaxOpaqueX < 320.0f && totalSubmittedQuads >= 1999 && stats.submittedWaterTriangles == 0 &&
+              stats.quadLimitHit,
+          "Out of quads: land stays contiguous and no ocean is drawn beyond it");
+
+    // With room for all the land, the ocean is drawn again.
+    bCfg.maxQuadsPerFrame = 8000;
+    RuntimeStats roomy{};
+    r.renderViaTessellator(rv, bCfg, fakeSc.data(), &fakeMat, &fakeMat, fns, roomy);
+    check(!roomy.quadLimitHit && roomy.submittedWaterTriangles > 0 && roomy.landReachBlocks > roomy.waterReachBlocks,
+          "Ocean inside the land's reach is drawn");
 
     // 4. HookStatus exposes worldgenHooked/worldgenHookMode cleanly (defaults safe fallback on host/stripped APK).
     const HookStatus hs = BedrockHooks::instance().status();

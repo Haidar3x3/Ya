@@ -1010,8 +1010,18 @@ void LodRenderer::renderViaTessellator(
     mOpaqueDrawQueue.clear();
     mOpaqueSlices.clear();
     if (opaqueBudget > 0 && !opaqueSections.empty()) {
-        collectPassQuads(opaqueSections, opaqueBudget, mOpaqueDrawQueue, mOpaqueSlices, false);
+        size_t consumed = 0;
+        collectPassQuads(opaqueSections, opaqueBudget, mOpaqueDrawQueue, mOpaqueSlices, false, &consumed);
+        // Out of quads: land stops here, so water has to stop here too.
+        if (mOpaqueDrawQueue.size() >= opaqueBudget && consumed > 0) {
+            const float reach = opaqueSections[consumed - 1].dist;
+            std::erase_if(mWaterSlices, [reach](const SectionSlice& slice) { return slice.dist > reach; });
+            outStats.quadLimitHit = true;
+        }
     }
+    // Slices are sorted farthest first.
+    outStats.landReachBlocks  = mOpaqueSlices.empty() ? 0.0f : mOpaqueSlices.front().dist;
+    outStats.waterReachBlocks = mWaterSlices.empty() ? 0.0f : mWaterSlices.front().dist;
 
     if (mOpaqueDrawQueue.empty() && mWaterDrawQueue.empty()) {
         outStats.visibleOpaqueSections = opaqueSections.size();

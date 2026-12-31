@@ -354,7 +354,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.15.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.16.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -755,7 +755,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.15.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
+        .description("v2.16.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -1263,6 +1263,9 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
            << " opaqueTris=" << stats.submittedOpaqueTriangles
            << " waterTris=" << stats.submittedWaterTriangles
            << " draws=" << stats.drawCalls
+           << " landReach=" << static_cast<int>(stats.landReachBlocks)
+           << " waterReach=" << static_cast<int>(stats.waterReachBlocks)
+           << " quadLimitHit=" << stats.quadLimitHit
            << " | [chunks] masked=" << cstats.loadedMasked
            << " verified=" << cstats.verifiedChunks
            << " scanR=" << cstats.scanRadiusChunks

@@ -178,6 +178,9 @@ struct RuntimeStats {
     uint64_t submittedOpaqueTriangles{0};
     uint64_t submittedWaterTriangles{0};
     uint64_t drawCalls{0};
+    float    landReachBlocks{0};   // farthest land section drawn
+    float    waterReachBlocks{0};  // farthest water section drawn
+    bool     quadLimitHit{false};
     uint64_t uploadsThisFrame{0};
     uint64_t pendingJobs{0};
     uint64_t completedMeshes{0};
