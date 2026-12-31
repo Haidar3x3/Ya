@@ -17,6 +17,8 @@ struct TopCell {
     uint8_t flags{0};
     BlockLook look{BlockLook::Plain};
 
+    bool hidden{false};  // seabed under distant water: no faces at all
+
     bool mergeableWith(const TopCell& o) const noexcept {
         return valid && o.valid
             && maxY == o.maxY
@@ -364,7 +366,7 @@ void buildLayer(
     auto evalFace = [&](int x, int z, int nx, int nz, bool isBorder) -> SideFaceSample {
         SideFaceSample s{};
         const TopCell& cell = grid[x * kSectionCells + z];
-        if (!cell.valid) return s;
+        if (!cell.valid || cell.hidden) return s;
 
         if (foliageMode) {
             int nTop = cell.minY;
@@ -644,6 +646,23 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                     submerged[x * kSectionCells + (z + 1)]) {
                     skipOpaqueTop[idx] = 1;
                 }
+            }
+        }
+    }
+
+    // Beyond the nearest ring the water is opaque and the sea floor cannot be seen: leave the floor
+    // out, and give the water flat colours so whole oceans merge into a few quads.
+    if (self.pos.level != LodLevel::Lod0 && opts.enableWaterPass && self.hasWater) {
+        for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
+            auto& water = waterGrid[i];
+            if (!water.valid) continue;
+            if (opaqueGrid[i].valid && water.maxY > opaqueGrid[i].maxY) {
+                opaqueGrid[i].hidden = true;
+                skipOpaqueTop[i] = 1;
+            }
+            if (water.b > water.g) {  // blue water; swamps keep their own colour
+                const bool warm = water.b - water.g <= 60;
+                water.r = warm ? 44 : 40, water.g = warm ? 152 : 116, water.b = warm ? 188 : 208;
             }
         }
     }

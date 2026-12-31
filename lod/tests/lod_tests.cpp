@@ -98,6 +98,26 @@ void testSeedFromMemory() {
           "Cache folders are named after the world and seed");
 }
 
+void testDistantOceanIsCheap() {
+    LodSectionData sea;
+    sea.pos = {LodLevel::Lod2, 0, 0};
+    sea.hasWater = true;
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            const int bed = 30 + (x * 5 + z * 3) % 20;  // uneven floor, depth-shaded water
+            sea.at(x, z).spans.push_back(FullDataPoint::make(50, static_cast<uint8_t>(110 + bed % 30), 220, 62, 1,
+                                                             BlockMaterialClass::Water, 0, 15));
+            sea.at(x, z).spans.push_back(FullDataPoint::make(194, 178, 128, kMinWorldY, bed - kMinWorldY + 1,
+                                                             BlockMaterialClass::OpaqueSolid, 0, 10));
+        }
+    }
+    sea.recomputeBounds();
+    const auto mesh = TerrainSimplifier::buildMesh(sea, {}, {});
+    const size_t water = mesh.waterIndices.size() / 6, floor = mesh.opaqueIndices.size() / 6;
+    check(floor == 0 && water > 0 && water <= 8, "A distant ocean is a few water quads with no sea floor",
+          "water=" + std::to_string(water) + " floor=" + std::to_string(floor));
+}
+
 void testRebuildGate() {
     RebuildGate g;
     const bool first = g.needed(0.0, 0, 80, 0, 0, 1, 0, false);
@@ -2952,6 +2972,7 @@ int main() {
     testVanillaTerrainHeights();
     std::cout << "=== BedrockLOD Standalone Unit Test & Benchmark Suite ===\n";
     testRebuildGate();
+    testDistantOceanIsCheap();
     testSeedFromMemory();
     testVertexAndDataPacking();
     testGreedyMeshingAndSkirts();
