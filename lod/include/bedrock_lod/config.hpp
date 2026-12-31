@@ -18,6 +18,12 @@ struct LodConfig {
     int         lod3MaxDistance{512};
     float       transitionHysteresis{0.08f}; // +/-8% hysteresis prevents ring thrashing
 
+    // Where each detail level ends, in blocks past the edge of the game's real chunks. A value
+    // below the one before it is raised to it, so detail only ever drops with distance.
+    int         detailFullBlocks{48};    // 1-block detail, at least 16
+    int         detailMediumBlocks{128}; // 2-block
+    int         detailLowBlocks{240};    // 4-block; 8 and 16-block beyond
+
     // Visual quality, anti-Z-fighting & transitions
     bool        enableSkirts{true};                // Eliminates T-junction cracks between LOD levels
     bool        enableGreedyMeshing{true};         // Merges adjacent coplanar identical-material top faces

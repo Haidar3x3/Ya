@@ -3016,11 +3016,34 @@ void testBlockTexturesAndTrees() {
     std::cout << "  crown columns " << crowns << ", trunks " << trunks << ", quads " << quads << "\n";
     check(trunks > 0 && crowns > trunks * 4 && floating == 0, "trees have a trunk under a wider crown");
 
+    // The sliders decide which level is used where.
     LodConfig cfg;
-    cfg.setRenderDistance(4096);
-    check(cfg.lod0MaxDistance == 208 && cfg.lod1MaxDistance == 336 && cfg.lod2MaxDistance == 592 &&
-              cfg.lod3MaxDistance == 1104 && cfg.lodRenderDistanceBlocks == 4096,
-          "long render distances keep the detailed rings close");
+    cfg.lodRenderDistanceBlocks = 1024;
+    cfg.detailFullBlocks = 20;
+    cfg.detailMediumBlocks = 150;
+    cfg.detailLowBlocks = 300;
+    cfg.enableDistantWorldGen = true;
+    cfg.dynamicQualityScaling = false;
+    LodManager manager(cfg);
+    manager.update({8.0, 80.0, 8.0}, 96.0f, 0.0f);
+    double farthest[kMaxLodLevels]{}, nearest[kMaxLodLevels];
+    std::fill(nearest, nearest + kMaxLodLevels, 1e9);
+    for (const auto& p : manager.getActiveSections()) {
+        const double span = sectionSpanBlocks(p.level);
+        const double dx = std::clamp(8.0, double(p.worldMinX()), p.worldMinX() + span) - 8.0;
+        const double dz = std::clamp(8.0, double(p.worldMinZ()), p.worldMinZ() + span) - 8.0;
+        const int l = static_cast<int>(p.level);
+        farthest[l] = std::max(farthest[l], std::hypot(dx, dz));
+        nearest[l] = std::min(nearest[l], std::hypot(dx, dz));
+    }
+    for (int l = 0; l < kMaxLodLevels; ++l) std::cout << "  level " << l << ": " << nearest[l] << " - " << farthest[l] << "\n";
+    // edges = 96 (real chunks) + 20 / 150 / 300
+    check(farthest[0] < 116 + 48 && nearest[1] >= 110 && nearest[2] >= 238 && nearest[3] >= 388,
+          "detail drops at the distances set by the sliders");
+    cfg.detailMediumBlocks = 16;  // below full: full wins
+    manager.updateConfig(cfg);
+    manager.update({8.0, 80.0, 8.0}, 96.0f, 0.0f);
+    check(!manager.getActiveSections().empty(), "out of order sliders still give a full ring set");
 }
 
 int main() {

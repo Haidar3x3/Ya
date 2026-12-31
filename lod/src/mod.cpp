@@ -95,6 +95,12 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
                     ConfigControlTypeV2::Button, "true"));
     b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks (up to 4096).",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodRenderDistanceBlocks), "128", "4096", "32"));
+    b.node(makeNode("detailFullBlocks", "general", "Full Detail Up To", "Blocks past your real chunks. Trees only show in full detail.",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.detailFullBlocks), "16", "512", "2"));
+    b.node(makeNode("detailMediumBlocks", "general", "Medium Detail Up To", "2-block detail until here.",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.detailMediumBlocks), "16", "1024", "2"));
+    b.node(makeNode("detailLowBlocks", "general", "Low Detail Up To", "4-block detail until here, very low beyond.",
+                    ConfigControlTypeV2::SliderInt, std::to_string(cfg.detailLowBlocks), "16", "2048", "2"));
     b.node(makeNode("enableDistantWorldGen", "general", "Generate Distant Terrain", "Synthesize unvisited Overworld terrain with cubiomes 26.4.",
                     ConfigControlTypeV2::Toggle, cfg.enableDistantWorldGen ? "true" : "false"));
     b.node(makeNode("enableBorderStitching", "general", "Stitch Real Chunk Borders", "Smoothly anchor generated height near real captured chunks.",
@@ -299,7 +305,7 @@ bool BedrockLodMod::load() {
             mConfig.loadFromFile(gUserSettingsPath);
             const auto it = user.find("lodRenderDistanceBlocks");
             if (it != user.end()) {
-                mConfig.setRenderDistance(std::atoi(it->second.c_str()));
+                mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(it->second.c_str()), 128, 4096);
             }
         }
     }
@@ -349,7 +355,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.17.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.18.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -577,7 +583,6 @@ void BedrockLodMod::applyConfigChange(bool rescaleRings) {
     // Keep ring thresholds monotonic whenever Max LOD Distance is dragged in-game.
     const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 4096);
     mConfig.lodRenderDistanceBlocks = maxD;
-    if (rescaleRings) mConfig.setRenderDistance(maxD);
     mConfig.biomeBlendRadius = std::clamp(mConfig.biomeBlendRadius, 0, 2);
     mConfig.colorVibrance = std::clamp(mConfig.colorVibrance, 0.80f, 1.40f);
     mConfig.lodDepthBias = std::clamp(mConfig.lodDepthBias, 0.0f, 0.50f);
@@ -630,6 +635,12 @@ void BedrockLodMod::registerModMenu() {
         } else if (key == "lodRenderDistanceBlocks") {
             mConfig.lodRenderDistanceBlocks = std::clamp(std::atoi(std::string(value).c_str()), 128, 4096);
             rescaleRings = true;
+        } else if (key == "detailFullBlocks") {
+            mConfig.detailFullBlocks = std::clamp(std::atoi(std::string(value).c_str()), 16, 512);
+        } else if (key == "detailMediumBlocks") {
+            mConfig.detailMediumBlocks = std::clamp(std::atoi(std::string(value).c_str()), 16, 1024);
+        } else if (key == "detailLowBlocks") {
+            mConfig.detailLowBlocks = std::clamp(std::atoi(std::string(value).c_str()), 16, 2048);
         } else if (key == "maxQuadsPerFrame") {
             mConfig.maxQuadsPerFrame = std::clamp(std::atoi(std::string(value).c_str()), 4000, 80000);
         } else if (key == "enableDistantWorldGen") {
@@ -745,7 +756,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.17.0 (MC 1.26.71.1) Block textures for natural terrain and shaped trees.")
+        .description("v2.18.0 (MC 1.26.71.1) Sliders for where each detail level ends.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -757,6 +768,12 @@ void BedrockLodMod::registerModMenu() {
                 std::to_string(mConfig.hideRadiusChunks), "0", "28")
         .config("lodRenderDistanceBlocks", "Max LOD Distance (blocks)", ConfigType::SliderInt,
                 std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
+        .config("detailFullBlocks", "Full Detail Up To", ConfigType::SliderInt,
+                std::to_string(mConfig.detailFullBlocks), "16", "512")
+        .config("detailMediumBlocks", "Medium Detail Up To", ConfigType::SliderInt,
+                std::to_string(mConfig.detailMediumBlocks), "16", "1024")
+        .config("detailLowBlocks", "Low Detail Up To", ConfigType::SliderInt,
+                std::to_string(mConfig.detailLowBlocks), "16", "2048")
         .config("maxQuadsPerFrame", "Max Quads / Frame", ConfigType::SliderInt,
                 std::to_string(mConfig.maxQuadsPerFrame), "4000", "80000")
         .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
@@ -831,7 +848,13 @@ void BedrockLodMod::registerModMenu() {
                        std::to_string(mConfig.hideRadiusChunks), "0", "28")
                .config("lodRenderDistanceBlocks", "Max LOD Distance", ConfigType::SliderInt,
                        std::to_string(mConfig.lodRenderDistanceBlocks), "128", "4096")
-               .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
+               .config("detailFullBlocks", "Full Detail Up To", ConfigType::SliderInt,
+                std::to_string(mConfig.detailFullBlocks), "16", "512")
+        .config("detailMediumBlocks", "Medium Detail Up To", ConfigType::SliderInt,
+                std::to_string(mConfig.detailMediumBlocks), "16", "1024")
+        .config("detailLowBlocks", "Low Detail Up To", ConfigType::SliderInt,
+                std::to_string(mConfig.detailLowBlocks), "16", "2048")
+        .config("enableDistantWorldGen", "Generate Distant Terrain", ConfigType::Toggle,
                        mConfig.enableDistantWorldGen ? "true" : "false")
                .config("strictChunkSolidCheck", "Verify Solid Chunks", ConfigType::Toggle,
                        mConfig.strictChunkSolidCheck ? "true" : "false")

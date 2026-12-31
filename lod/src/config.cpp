@@ -87,6 +87,9 @@ void LodConfig::applyRecommendedPreset() noexcept {
     lod1MaxDistance             = 272;
     lod2MaxDistance             = 384;
     lod3MaxDistance             = 512;
+    detailFullBlocks            = 48;
+    detailMediumBlocks          = 128;
+    detailLowBlocks             = 240;
     transitionHysteresis        = 0.08f;
     enableSkirts                = true;
     enableGreedyMeshing         = true;
@@ -124,15 +127,6 @@ void LodConfig::applyRecommendedPreset() noexcept {
     chunkCaptureBudgetPerTick   = 2;
 }
 
-void LodConfig::setRenderDistance(int blocks) noexcept {
-    const int maxD = std::clamp(blocks, 128, 4096);
-    lodRenderDistanceBlocks = maxD;
-    lod0MaxDistance = std::clamp(maxD * 22 / 100, 160, 208);
-    lod1MaxDistance = std::clamp(maxD * 36 / 100, lod0MaxDistance + 48, lod0MaxDistance + 128);
-    lod2MaxDistance = std::clamp(maxD * 58 / 100, lod1MaxDistance + 48, lod1MaxDistance + 256);
-    lod3MaxDistance = std::clamp(maxD * 84 / 100, lod2MaxDistance + 48, lod2MaxDistance + 512);
-}
-
 bool LodConfig::loadFromFile(const std::string& path) {
     std::ifstream in(path);
     if (!in.is_open()) return false;
@@ -147,6 +141,9 @@ bool LodConfig::loadFromFile(const std::string& path) {
     parseInt(json, "lod1MaxDistance", lod1MaxDistance, 128, 1536);
     parseInt(json, "lod2MaxDistance", lod2MaxDistance, 192, 2048);
     parseInt(json, "lod3MaxDistance", lod3MaxDistance, 256, 3072);
+    parseInt(json, "detailFullBlocks", detailFullBlocks, 16, 512);
+    parseInt(json, "detailMediumBlocks", detailMediumBlocks, 16, 1024);
+    parseInt(json, "detailLowBlocks", detailLowBlocks, 16, 2048);
     parseFloat(json, "transitionHysteresis", transitionHysteresis, 0.0f, 0.4f);
 
     parseBool(json, "enableSkirts", enableSkirts);
@@ -215,6 +212,9 @@ bool LodConfig::saveToFile(const std::string& path) const {
         << "  \"lod1MaxDistance\": " << lod1MaxDistance << ",\n"
         << "  \"lod2MaxDistance\": " << lod2MaxDistance << ",\n"
         << "  \"lod3MaxDistance\": " << lod3MaxDistance << ",\n"
+        << "  \"detailFullBlocks\": " << detailFullBlocks << ",\n"
+        << "  \"detailMediumBlocks\": " << detailMediumBlocks << ",\n"
+        << "  \"detailLowBlocks\": " << detailLowBlocks << ",\n"
         << "  \"transitionHysteresis\": " << transitionHysteresis << ",\n"
         << "  \"enableSkirts\": " << (enableSkirts ? "true" : "false") << ",\n"
         << "  \"enableGreedyMeshing\": " << (enableGreedyMeshing ? "true" : "false") << ",\n"
@@ -274,6 +274,9 @@ std::string LodConfig::defaultConfigJson() {
        << "  \"lod1MaxDistance\": " << cfg.lod1MaxDistance << ",\n"
        << "  \"lod2MaxDistance\": " << cfg.lod2MaxDistance << ",\n"
        << "  \"lod3MaxDistance\": " << cfg.lod3MaxDistance << ",\n"
+       << "  \"detailFullBlocks\": " << cfg.detailFullBlocks << ",\n"
+       << "  \"detailMediumBlocks\": " << cfg.detailMediumBlocks << ",\n"
+       << "  \"detailLowBlocks\": " << cfg.detailLowBlocks << ",\n"
        << "  \"transitionHysteresis\": " << cfg.transitionHysteresis << ",\n"
        << "  \"enableSkirts\": true,\n"
        << "  \"enableGreedyMeshing\": true,\n"
@@ -333,6 +336,9 @@ std::string LodConfig::defaultSchemaJson() {
     "lod0MaxDistance": { "type": "integer", "title": "LOD 0 Max Distance", "minimum": 64, "maximum": 1024 },
     "lod1MaxDistance": { "type": "integer", "title": "LOD 1 Max Distance", "minimum": 128, "maximum": 1536 },
     "lod2MaxDistance": { "type": "integer", "title": "LOD 2 Max Distance", "minimum": 192, "maximum": 2048 },
+    "detailFullBlocks": { "type": "integer", "title": "Full Detail Up To", "minimum": 16, "maximum": 512 },
+    "detailMediumBlocks": { "type": "integer", "title": "Medium Detail Up To", "minimum": 16, "maximum": 1024 },
+    "detailLowBlocks": { "type": "integer", "title": "Low Detail Up To", "minimum": 16, "maximum": 2048 },
     "lod3MaxDistance": { "type": "integer", "title": "LOD 3 Max Distance", "minimum": 256, "maximum": 3072 },
     "transitionHysteresis": { "type": "number", "title": "Transition Hysteresis", "minimum": 0.0, "maximum": 0.4 },
     "enableSkirts": { "type": "boolean", "title": "Boundary Skirts", "description": "Eliminates T-junction cracks between neighboring LOD levels." },

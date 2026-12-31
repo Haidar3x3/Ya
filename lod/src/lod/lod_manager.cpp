@@ -319,13 +319,15 @@ void LodManager::update(const Vec3d& cameraPos, float vanillaRenderDistanceBlock
     // genuinely loaded real chunks in O(1) while empty/unrendered chunks stay seamlessly filled.
     const double innerCull = 0.0;
 
-    // Keep LOD0 crisp around vanilla chunks (~48 blocks beyond loaded edge) without
-    // allowing dynamic quality scaling to shrink LOD1/LOD2 blobs into the player's face.
-    const double t0Floor = std::min(maxDist, vanillaBase + 16.0);
-    const double t0 = std::max(t0Floor, std::min(maxDist * 0.72, std::max(cfg.lod0MaxDistance * scale, vanillaBase + 16.0)));
-    const double t1 = std::min(maxDist * 0.82, std::max(cfg.lod1MaxDistance * scale, t0 + 64.0));
-    const double t2 = std::min(maxDist * 0.91, std::max(cfg.lod2MaxDistance * scale, t1 + 64.0));
-    const double t3 = std::min(maxDist * 0.97, std::max(cfg.lod3MaxDistance * scale, t2 + 48.0));
+    // Each level ends where the user set it, measured past the real chunks. Full detail always
+    // reaches 16 blocks past them, so no coarse section ever overlaps real terrain.
+    const double full = std::max(16.0, cfg.detailFullBlocks * scale);
+    const double medium = std::max(full, cfg.detailMediumBlocks * scale);
+    const double low = std::max(medium, cfg.detailLowBlocks * scale);
+    const double t0 = std::min(maxDist, vanillaBase + full);
+    const double t1 = std::min(maxDist, vanillaBase + medium);
+    const double t2 = std::min(maxDist, vanillaBase + low);
+    const double t3 = std::min(maxDist, t2 + 256.0);
     const std::array<double, 4> adaptThresh = {t0, t1, t2, t3};
     const double h = static_cast<double>(std::clamp(cfg.transitionHysteresis, 0.0f, 0.35f));
 
