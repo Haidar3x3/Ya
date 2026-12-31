@@ -90,6 +90,8 @@ struct FullDataPoint {
 /// One vertical column of non-empty spans stored top-down (highest Y first).
 struct DataColumn {
     std::vector<FullDataPoint> spans;
+    uint8_t groundTex{0};  // texture layer of the top solid block, 0 = pick by colour
+    uint8_t leafTex{0};    // texture layer of the canopy
 
     int topOpaqueY() const noexcept;
     int topWaterY() const noexcept;

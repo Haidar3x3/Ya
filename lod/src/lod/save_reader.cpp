@@ -1,3 +1,4 @@
+#include "bedrock_lod/tex_layers.hpp"
 #include "bedrock_lod/save_reader.hpp"
 
 #include <zlib.h>
@@ -296,10 +297,11 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
                     if (cls.material == BlockMaterialClass::Water) {
                         if (waterTop < kMinWorldY) { waterTop = wy; water = cls; }
                     } else if (cls.material == BlockMaterialClass::Foliage) {
-                        if (leafTop < kMinWorldY) { leafTop = wy; leaf = cls; }
+                        if (leafTop < kMinWorldY) { leafTop = wy; leaf = cls; col.leafTex = tex::blockTexture(name); }
                         leafBottom = wy;
                     } else {
                         ground = cls;
+                        col.groundTex = tex::blockTexture(name);
                         groundY = wy;
                         break;
                     }

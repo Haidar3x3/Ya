@@ -274,7 +274,7 @@ bool BedrockLodMod::load() {
     }
 
     // Cached far terrain from before 2.12.0 has the old colours baked in.
-    const std::string terrainStamp = mDataDir + "/terrain_v3.stamp";
+    const std::string terrainStamp = mDataDir + "/terrain_v4.stamp";
     if (!std::filesystem::exists(terrainStamp, ec)) {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
         std::filesystem::create_directories(mDataDir, ec);
@@ -299,12 +299,7 @@ bool BedrockLodMod::load() {
             mConfig.loadFromFile(gUserSettingsPath);
             const auto it = user.find("lodRenderDistanceBlocks");
             if (it != user.end()) {
-                const int maxD = std::clamp(std::atoi(it->second.c_str()), 128, 4096);
-                mConfig.lodRenderDistanceBlocks = maxD;
-                mConfig.lod0MaxDistance = std::clamp(maxD * 22 / 100, 160, 208);
-                mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 36 / 100);
-                mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 58 / 100);
-                mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 84 / 100);
+                mConfig.setRenderDistance(std::atoi(it->second.c_str()));
             }
         }
     }
@@ -354,7 +349,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.16.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.17.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -582,12 +577,7 @@ void BedrockLodMod::applyConfigChange(bool rescaleRings) {
     // Keep ring thresholds monotonic whenever Max LOD Distance is dragged in-game.
     const int maxD = std::clamp(mConfig.lodRenderDistanceBlocks, 128, 4096);
     mConfig.lodRenderDistanceBlocks = maxD;
-    if (rescaleRings) {
-        mConfig.lod0MaxDistance = std::clamp(maxD * 22 / 100, 160, 208);
-        mConfig.lod1MaxDistance = std::max(mConfig.lod0MaxDistance + 48, maxD * 36 / 100);
-        mConfig.lod2MaxDistance = std::max(mConfig.lod1MaxDistance + 48, maxD * 58 / 100);
-        mConfig.lod3MaxDistance = std::max(mConfig.lod2MaxDistance + 48, maxD * 84 / 100);
-    }
+    if (rescaleRings) mConfig.setRenderDistance(maxD);
     mConfig.biomeBlendRadius = std::clamp(mConfig.biomeBlendRadius, 0, 2);
     mConfig.colorVibrance = std::clamp(mConfig.colorVibrance, 0.80f, 1.40f);
     mConfig.lodDepthBias = std::clamp(mConfig.lodDepthBias, 0.0f, 0.50f);
@@ -755,7 +745,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.16.0 (MC 1.26.71.1) Distant terrain heights now use the game's own terrain formula.")
+        .description("v2.17.0 (MC 1.26.71.1) Block textures for natural terrain and shaped trees.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,

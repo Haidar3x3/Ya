@@ -72,6 +72,9 @@ struct LodConfig {
     std::string logLevel{"info"};
 
     void applyRecommendedPreset() noexcept;
+    /// Sets the max distance and the detail rings below it. The rings stay close in even at long
+    /// range, so most of the far view is drawn with coarse (cheap) sections.
+    void setRenderDistance(int blocks) noexcept;
     bool loadFromFile(const std::string& path);
     bool saveToFile(const std::string& path) const;
     static std::string defaultConfigJson();

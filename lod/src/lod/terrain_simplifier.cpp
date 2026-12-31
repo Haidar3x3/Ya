@@ -209,14 +209,16 @@ void buildLayer(
             if (opts.enableGreedyMeshing) {
                 while (cell.ao[0] == cell.ao[3] && cell.ao[1] == cell.ao[2] && x + w < kSectionCells) {
                     const int nIdx = (x + w) * kSectionCells + z;
-                    if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx])) break;
+                    if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx]) ||
+                        (foliageMode && cell.minY != grid[nIdx].minY)) break;
                     ++w;
                 }
                 bool canGrow = true;
                 while (cell.ao[0] == cell.ao[1] && cell.ao[3] == cell.ao[2] && z + h < kSectionCells && canGrow) {
                     for (int dx = 0; dx < w; ++dx) {
                         const int nIdx = (x + dx) * kSectionCells + (z + h);
-                        if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx])) {
+                        if (visited[nIdx] || isTopSkipped(nIdx) || !cell.mergeableWith(grid[nIdx]) ||
+                            (foliageMode && cell.minY != grid[nIdx].minY)) {
                             canGrow = false;
                             break;
                         }
@@ -372,7 +374,8 @@ void buildLayer(
             int nTop = cell.minY;
             if (nx >= 0 && nx < kSectionCells && nz >= 0 && nz < kSectionCells) {
                 const auto& nc = grid[nx * kSectionCells + nz];
-                if (nc.valid) nTop = nc.maxY;
+                // A neighbouring crown that starts higher leaves a gap below it: draw the whole side.
+                if (nc.valid && nc.minY <= cell.minY) nTop = nc.maxY;
             }
             const int yTop = cell.maxY;
             const int yBot = std::max(static_cast<int>(cell.minY), nTop);
@@ -585,7 +588,8 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                     static_cast<uint8_t>((s->skyLight() << 4) | (s->blockLight() & 0x0Fu)),
                     {255, 255, 255, 255},
                     s->flags(),
-                    lookFor(s->r(), s->g(), s->b(), s->flags())
+                    col.groundTex ? static_cast<BlockLook>(kTypedLook + col.groundTex)
+                                  : lookFor(s->r(), s->g(), s->b(), s->flags())
                 };
             }
             const int floorTop = opaqueGrid[idx].valid ? opaqueGrid[idx].maxY : kMinWorldY;
@@ -599,7 +603,7 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                         static_cast<uint8_t>((sp.skyLight() << 4) | (sp.blockLight() & 0x0Fu)),
                         {255, 255, 255, 255},
                         static_cast<uint8_t>(sp.flags() | kDataFlagFoliage),
-                        BlockLook::Leaves
+                        col.leafTex ? static_cast<BlockLook>(kTypedLook + col.leafTex) : BlockLook::Leaves
                     };
                     hasFoliageLayer = true;
                     break;

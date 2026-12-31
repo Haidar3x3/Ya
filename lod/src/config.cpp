@@ -124,6 +124,15 @@ void LodConfig::applyRecommendedPreset() noexcept {
     chunkCaptureBudgetPerTick   = 2;
 }
 
+void LodConfig::setRenderDistance(int blocks) noexcept {
+    const int maxD = std::clamp(blocks, 128, 4096);
+    lodRenderDistanceBlocks = maxD;
+    lod0MaxDistance = std::clamp(maxD * 22 / 100, 160, 208);
+    lod1MaxDistance = std::clamp(maxD * 36 / 100, lod0MaxDistance + 48, lod0MaxDistance + 128);
+    lod2MaxDistance = std::clamp(maxD * 58 / 100, lod1MaxDistance + 48, lod1MaxDistance + 256);
+    lod3MaxDistance = std::clamp(maxD * 84 / 100, lod2MaxDistance + 48, lod2MaxDistance + 512);
+}
+
 bool LodConfig::loadFromFile(const std::string& path) {
     std::ifstream in(path);
     if (!in.is_open()) return false;

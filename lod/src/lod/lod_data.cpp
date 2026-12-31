@@ -120,6 +120,12 @@ DataColumn mergeColumns2x2(
         blendedTop = static_cast<int>(std::lround(meanTop * 0.72f + static_cast<float>(maxSolidY) * 0.28f));
     }
 
+    for (const auto* col : inputs) {
+        if (!col) continue;
+        if (!merged.groundTex && col->topOpaque()) merged.groundTex = col->groundTex;
+        if (!merged.leafTex) merged.leafTex = col->leafTex;
+    }
+
     // Preserve water strictly above solid bed (never coplanar Y) to avoid shoreline Z-fighting.
     bool emittedWater = false;
     int avgWaterMax = kMinWorldY;

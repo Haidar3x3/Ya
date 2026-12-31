@@ -201,7 +201,7 @@ const Terrain& study(GLuint id) {
 }
 
 // Looks (BlockLook): 0 plain, 1 grass, 2 snowy grass, 3 sand, 4 snow, 5 stone, 6 dirt, 7 leaves,
-// 8 water. Layers as in tex_layers.hpp.
+// 8 water, 16+n texture layer n. Layers as in tex_layers.hpp.
 constexpr const char* kVertexShader = R"(#version 300 es
 layout(location = 0) in highp vec3 aPos;
 layout(location = 1) in lowp vec4 aAlbedo;
@@ -262,8 +262,18 @@ void main() {
     else if (look == 5) layer = 4;
     else if (look == 6) layer = 3;
     else if (look == 7) { layer = 8; tint = vAlbedo / uLeafAvg; }
+    else if (look >= 16) {
+        layer = look - 16;
+        bool cliff = side && steep && below >= 4.0;
+        if (layer >= kFirstGround && layer <= kLastGround) { if (cliff) layer = 4; }
+        else if (layer == kPodzol || layer == kMycelium) {
+            if (face == 1) layer = 3;
+            else if (side) layer = cliff ? 4 : (below < 1.0 ? layer + 1 : 3);
+        } else if ((layer == kSandstone || layer == kRedSandstone) && side) layer += 1;
+        if (layer == 8 || layer >= kFirstLeaves && layer <= kLastLeaves) tint = vAlbedo / uLeafAvg;
+    }
     vec4 t = texture(uTex, vec3(vUv, float(layer)));
-    bool tinted = layer == 0 || layer == 1 || layer == 8 || (layer == 2 && t.a > 0.5);
+    bool tinted = layer == 0 || t.a > 0.5;  // alpha marks grey texels
     vec3 colour = tinted ? t.rgb * tint : t.rgb;
     colour = mix(colour * vLight.x, uFog, vLight.y);
     oColour = vec4(colour, vLight.z);
@@ -291,7 +301,19 @@ GLuint compile(GLenum kind, const char* source) {
 
 bool makeObjects() {
     if (gProg) return true;
-    const GLuint v = compile(GL_VERTEX_SHADER, kVertexShader), f = compile(GL_FRAGMENT_SHADER, kFragmentShader);
+    // The layer numbers the shader needs, from the enum so they cannot drift apart.
+    std::string fragment = kFragmentShader;
+    std::string defines;
+    for (const auto& [name, value] : {std::pair{"kFirstGround", tex::CoarseDirt}, std::pair{"kLastGround", tex::RedSand},
+                                      std::pair{"kPodzol", tex::PodzolTop}, std::pair{"kMycelium", tex::MyceliumTop},
+                                      std::pair{"kSandstone", tex::SandstoneTop},
+                                      std::pair{"kRedSandstone", tex::RedSandstoneTop},
+                                      std::pair{"kFirstLeaves", tex::LeavesSpruce},
+                                      std::pair{"kLastLeaves", tex::LeavesPaleOak}}) {
+        defines += std::string("#define ") + name + " " + std::to_string(static_cast<int>(value)) + "\n";
+    }
+    fragment.insert(fragment.find('\n') + 1, defines);
+    const GLuint v = compile(GL_VERTEX_SHADER, kVertexShader), f = compile(GL_FRAGMENT_SHADER, fragment.c_str());
     const GLuint p = glCreateProgram();
     glAttachShader(p, v);
     glAttachShader(p, f);

@@ -58,6 +58,8 @@ inline constexpr uint8_t kVertSkirtBit   = 0x80; // Bit 7: boundary skirt vertex
 
 /// What a surface is made of; picks the block texture of a far quad.
 enum class BlockLook : uint8_t { Plain, Grass, SnowyGrass, Sand, Snow, Stone, Dirt, Leaves, Water };
+/// A look of kTypedLook + n draws texture layer n (tex_layers.hpp) instead.
+inline constexpr int kTypedLook = 16;
 
 /// Mobile-optimized 16-byte aligned vertex for OpenGL ES 3.0.
 /// Cuts memory bandwidth by ~33-55% compared to 24-36 byte standard terrain vertices.

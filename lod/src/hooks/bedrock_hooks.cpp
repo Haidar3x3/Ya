@@ -1,4 +1,5 @@
 #include "bedrock_lod/pack_colors.hpp"
+#include "bedrock_lod/tex_layers.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/platform_android.hpp"
 
@@ -921,6 +922,8 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
             auto& col = section->at(lx, lz);
             col.spans.clear();
 
+            col.groundTex = col.leafTex = 0;
+
             if (cls.material == BlockMaterialClass::Water) {
                 section->hasWater = true;
                 int bedY = topY - 1;
@@ -938,6 +941,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                             continue;
                         }
                         bedCls = cand;
+                        col.groundTex = tex::blockTexture(bname);
                         break;
                     }
                 }
@@ -951,6 +955,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                 const int bedSpan = std::max(1, bedTop - minY + 1);
                 col.spans.push_back(FullDataPoint::make(bedCls.r, bedCls.g, bedCls.b, minY, bedSpan, BlockMaterialClass::OpaqueSolid, 0, 10, 0));
             } else if (cls.material == BlockMaterialClass::Foliage) {
+                col.leafTex = tex::blockTexture(name);
                 // Separate floating leaf crown from the solid ground floor underneath.
                 int leafBot = topY;
                 int floorY = topY - 1;
@@ -981,6 +986,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                         col.spans.push_back(FullDataPoint::make(fr, fg, fb, minY, floorSpan,
                                                                 BlockMaterialClass::OpaqueSolid, 0, 12, bcls.flags));
                         foundFloor = true;
+                        col.groundTex = tex::blockTexture(bname);
                         break;
                     }
                 }
@@ -992,6 +998,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                                                             BlockMaterialClass::Foliage, 0, 15, cls.flags));
                 }
             } else {
+                col.groundTex = tex::blockTexture(name);
                 const int spanH = std::max(2, topY - minY + 1);
                 col.spans.push_back(FullDataPoint::make(cr, cg, cb, minY, spanH,
                                                         BlockMaterialClass::OpaqueSolid, 0, 15, cls.flags));
@@ -1813,7 +1820,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.16.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.17.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

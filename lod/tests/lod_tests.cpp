@@ -1,3 +1,4 @@
+#include "bedrock_lod/tex_layers.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -2973,11 +2974,61 @@ void testVanillaTerrainHeights() {
     check(wrong == 0, "Terrain heights match real Minecraft chunks", detail);
 }
 
+void testBlockTexturesAndTrees() {
+    std::cout << "\n[2.17] Block textures, trees and detail rings\n";
+    check(tex::blockTexture("minecraft:cherry_wood") == tex::LogCherry &&
+              tex::blockTexture("minecraft:cherry_planks") == tex::PlanksCherry &&
+              tex::blockTexture("minecraft:dark_oak_log") == tex::LogDarkOak &&
+              tex::blockTexture("minecraft:pale_oak_leaves") == tex::LeavesPaleOak &&
+              tex::blockTexture("minecraft:red_sandstone") == tex::RedSandstoneTop &&
+              tex::blockTexture("minecraft:red_terracotta") == tex::RedTerracotta &&
+              tex::blockTexture("minecraft:mud") == tex::Mud &&
+              tex::blockTexture("minecraft:grass_block") == 0 && tex::blockTexture("minecraft:sand") == 0,
+          "block names pick their own texture layer");
+
+    auto saved = std::make_unique<LodSectionData>();
+    saved->pos = {LodLevel::Lod0, 0, 0};
+    auto& col = saved->at(3, 4);
+    col.spans.push_back(FullDataPoint::make(208, 166, 160, 0, 70, BlockMaterialClass::OpaqueSolid, 0, 15));
+    col.groundTex = tex::LogCherry;
+    col.leafTex = tex::LeavesCherry;
+    const auto bytes = lod_codec::encodeSection(*saved);
+    auto back = std::make_unique<LodSectionData>();
+    check(lod_codec::decodeSection(bytes.data(), bytes.size(), *back) && back->at(3, 4).groundTex == tex::LogCherry &&
+              back->at(3, 4).leafTex == tex::LeavesCherry,
+          "the cache keeps each column's textures");
+
+    const WorldGenLod gen(12345, 1);
+    int trunks = 0, crowns = 0, floating = 0;
+    size_t quads = 0;
+    for (int sx = -24; sx < 24; sx += 2) {
+        for (int sz = -24; sz < 24; sz += 2) {
+            const auto section = gen.generateSection({LodLevel::Lod0, sx, sz}, 1, false);
+            quads += TerrainSimplifier::buildMesh(section, {}, {}).opaqueTriangleCount() / 2;
+            for (const auto& c : section.columns) {
+                if (!c.leafTex) continue;
+                ++crowns;
+                if (c.groundTex >= tex::LogOak && c.groundTex <= tex::LogPaleOak) ++trunks;
+                if (c.topOpaque() && c.spans.front().maxY() <= c.topOpaque()->maxY()) ++floating;
+            }
+        }
+    }
+    std::cout << "  crown columns " << crowns << ", trunks " << trunks << ", quads " << quads << "\n";
+    check(trunks > 0 && crowns > trunks * 4 && floating == 0, "trees have a trunk under a wider crown");
+
+    LodConfig cfg;
+    cfg.setRenderDistance(4096);
+    check(cfg.lod0MaxDistance == 208 && cfg.lod1MaxDistance == 336 && cfg.lod2MaxDistance == 592 &&
+              cfg.lod3MaxDistance == 1104 && cfg.lodRenderDistanceBlocks == 4096,
+          "long render distances keep the detailed rings close");
+}
+
 int main() {
     testVanillaTerrainHeights();
     std::cout << "=== BedrockLOD Standalone Unit Test & Benchmark Suite ===\n";
     testRebuildGate();
     testDistantOceanIsCheap();
+    testBlockTexturesAndTrees();
     testSeedFromMemory();
     testVertexAndDataPacking();
     testGreedyMeshingAndSkirts();

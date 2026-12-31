@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <unordered_map>
 
 namespace bedrock_lod::tex {
 namespace {
@@ -22,17 +23,27 @@ bool readImageFile(const fs::path& file, pack::Image& img) {
     return pack::decodeImage(bytes.data(), bytes.size(), img);
 }
 
-// First file called name.png / name.tga anywhere below dir.
-bool findBelow(const fs::path& dir, const std::string& name, pack::Image& img) {
+// Every png / tga below dir by file name; the first one found wins.
+using Index = std::unordered_map<std::string, fs::path>;
+
+Index indexBelow(const fs::path& dir) {
+    Index out;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const auto ext = it->path().extension();
-        if ((ext == ".png" || ext == ".tga") && it->path().stem() == name && readImageFile(it->path(), img)) {
-            return true;
-        }
+        if (ext == ".png" || ext == ".tga") out.emplace(it->path().stem().string(), it->path());
     }
-    return false;
+    return out;
 }
+
+bool load(const Index& index, const char* name, pack::Image& img) {
+    const auto it = index.find(name);
+    return it != index.end() && readImageFile(it->second, img);
+}
+
+bool isLeaves(int l) { return l == Leaves || (l >= LeavesSpruce && l <= LeavesPaleOak); }
+// Grey textures the game colours per biome; the others already have their colour.
+bool greyLeaves(int l) { return l == Leaves || (l >= LeavesSpruce && l <= LeavesMangrove); }
 
 // Copies the first frame to kSize. tinted: every texel takes the biome colour; grass_side marks
 // its own tinted texels with alpha, and holes in leaves read as shadow.
@@ -46,33 +57,122 @@ void putLayer(const pack::Image& img, int layer, uint8_t* dst) {
             o[3] = 0;
             if (layer == GrassTop) o[3] = 255;
             if (layer == GrassSide) o[3] = p[3] >= 128 ? 255 : 0;
-            if (layer == Leaves) {
-                o[3] = 255;
-                if (p[3] < 128) o[0] = o[1] = o[2] = 80;
+            if (greyLeaves(layer)) o[3] = 255;
+            if (isLeaves(layer) && p[3] < 128) {
+                // Holes read as shadow.
+                if (greyLeaves(layer)) o[0] = o[1] = o[2] = 80;
+                else o[0] = 70, o[1] = 60, o[2] = 50;
+                if (layer == LeavesCherry) o[0] = 160, o[1] = 100, o[2] = 130;
+                if (layer == LeavesPaleOak) o[0] = o[1] = o[2] = 74;
             }
         }
     }
 }
 
-// Flat stand-in in the block's usual colour when no image can be found.
+struct Source {
+    const char* file;
+    uint8_t r, g, b;  // stand-in colour when no image can be found
+};
+constexpr Source kSources[] = {
+    {"", 255, 255, 255}, {"grass_top", 147, 147, 147}, {"grass_side", 134, 96, 67}, {"dirt", 134, 96, 67},
+    {"stone", 125, 125, 125}, {"sand", 219, 207, 163}, {"snow", 240, 246, 250},
+    {"grass_side_snowed", 170, 151, 133}, {"leaves_oak", 132, 132, 132},
+    {"coarse_dirt", 119, 85, 59}, {"mud", 60, 57, 61}, {"moss_block", 89, 109, 45}, {"gravel", 131, 127, 126},
+    {"clay", 160, 166, 179}, {"red_sand", 190, 102, 33},
+    {"dirt_podzol_top", 91, 63, 24}, {"dirt_podzol_side", 122, 87, 57}, {"mycelium_top", 111, 98, 101},
+    {"mycelium_side", 113, 87, 71},
+    {"sandstone_top", 224, 214, 170}, {"sandstone_normal", 216, 203, 156}, {"red_sandstone_top", 181, 98, 31},
+    {"red_sandstone_normal", 186, 99, 29},
+    {"cobblestone", 127, 127, 127}, {"cobblestone_mossy", 110, 118, 95}, {"stone_andesite", 136, 136, 137},
+    {"stone_diorite", 189, 188, 189}, {"stone_granite", 149, 103, 86}, {"deepslate", 80, 80, 83},
+    {"tuff", 108, 109, 103}, {"calcite", 223, 224, 220}, {"dripstone_block", 134, 108, 93},
+    {"basalt_side", 73, 73, 77},
+    {"hardened_clay", 152, 94, 68}, {"hardened_clay_stained_white", 210, 178, 161},
+    {"hardened_clay_stained_orange", 162, 84, 38}, {"hardened_clay_stained_yellow", 186, 133, 35},
+    {"hardened_clay_stained_brown", 77, 51, 36}, {"hardened_clay_stained_red", 143, 61, 47},
+    {"hardened_clay_stained_silver", 135, 107, 98},
+    {"ice", 145, 184, 253}, {"ice_packed", 142, 180, 250}, {"blue_ice", 116, 168, 253},
+    {"leaves_spruce", 126, 126, 126}, {"leaves_birch", 132, 132, 132}, {"leaves_jungle", 150, 150, 150},
+    {"leaves_acacia", 140, 140, 140}, {"leaves_big_oak", 140, 140, 140}, {"mangrove_leaves", 130, 130, 130},
+    {"cherry_leaves", 229, 172, 194}, {"azalea_leaves", 90, 115, 44}, {"pale_oak_leaves", 116, 122, 112},
+    {"log_oak", 109, 85, 50}, {"log_spruce", 58, 37, 16}, {"log_birch", 216, 215, 210},
+    {"log_jungle", 85, 68, 25}, {"log_acacia", 103, 96, 86}, {"log_big_oak", 60, 46, 26},
+    {"mangrove_log_side", 83, 66, 41}, {"cherry_log_side", 54, 33, 44}, {"pale_oak_log_side", 87, 77, 71},
+    {"planks_oak", 162, 130, 78}, {"planks_spruce", 114, 84, 48}, {"planks_birch", 192, 175, 121},
+    {"planks_jungle", 160, 115, 80}, {"planks_acacia", 168, 90, 50}, {"planks_big_oak", 66, 43, 20},
+    {"mangrove_planks", 117, 54, 48}, {"cherry_planks", 226, 178, 172}, {"pale_oak_planks", 227, 217, 216}};
+static_assert(sizeof(kSources) / sizeof(kSources[0]) == kLayers, "one source per layer");
+
+// Flat stand-in in the block's usual colour.
 void noiseLayer(int layer, uint8_t* dst) {
-    static const uint8_t kBase[kLayers][3] = {{255, 255, 255}, {147, 147, 147}, {134, 96, 67},  {134, 96, 67},
-                                              {125, 125, 125}, {219, 207, 163}, {240, 246, 250}, {170, 151, 133},
-                                              {132, 132, 132}};
-    const bool tinted = layer == Flat || layer == GrassTop || layer == Leaves;
+    const Source& source = kSources[layer];
+    const uint8_t base[3] = {source.r, source.g, source.b};
+    const bool tinted = layer == Flat || layer == GrassTop || greyLeaves(layer);
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
             uint32_t h = static_cast<uint32_t>((x / 2) * 374761393 + (y / 2) * 668265263 + layer * 2246822519u);
             h = (h ^ (h >> 13)) * 1274126177u;
             const int grain = layer == Flat ? 0 : static_cast<int>((h >> 16) % 29u) - 14;
             uint8_t* o = dst + (y * kSize + x) * 4;
-            for (int c = 0; c < 3; ++c) o[c] = static_cast<uint8_t>(std::clamp(kBase[layer][c] + grain, 0, 255));
+            for (int c = 0; c < 3; ++c) o[c] = static_cast<uint8_t>(std::clamp(base[c] + grain, 0, 255));
             o[3] = tinted ? 255 : 0;
         }
     }
 }
 
 } // namespace
+
+uint8_t blockTexture(std::string_view name) noexcept {
+    if (name.rfind("minecraft:", 0) == 0) name.remove_prefix(10);
+    const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    // oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak
+    const int species = has("pale_oak") ? 8 : has("dark_oak") ? 5 : has("spruce") ? 1 : has("birch") ? 2
+                        : has("jungle") ? 3 : has("acacia") ? 4 : has("mangrove") ? 6 : has("cherry") ? 7 : 0;
+    if (has("leaves")) {
+        static constexpr Layer kLeaf[] = {Leaves, LeavesSpruce, LeavesBirch, LeavesJungle, LeavesAcacia,
+                                          LeavesDarkOak, LeavesMangrove, LeavesCherry, LeavesPaleOak};
+        return has("azalea") ? LeavesAzalea : kLeaf[species];
+    }
+    const bool netherWood = has("crimson") || has("warped");
+    const bool bark = has("_log") || has("_wood") || name == "log" || name == "log2" || name == "wood";
+    if (!netherWood && (has("planks") || (bark && has("stripped")))) return static_cast<uint8_t>(PlanksOak + species);
+    if (!netherWood && bark) return static_cast<uint8_t>(LogOak + species);
+
+    if (name == "coarse_dirt") return CoarseDirt;
+    if (name == "podzol") return PodzolTop;
+    if (name == "mycelium") return MyceliumTop;
+    if (name == "mud") return Mud;
+    if (name == "moss_block") return Moss;
+    if (name == "gravel") return Gravel;
+    if (name == "clay") return Clay;
+    if (name == "red_sand") return RedSand;
+    if (has("red_sandstone")) return RedSandstoneTop;
+    if (has("sandstone")) return SandstoneTop;
+    if (has("glazed")) return 0;
+    if (has("terracotta") || has("hardened_clay")) {
+        if (has("white")) return WhiteTerracotta;
+        if (has("orange")) return OrangeTerracotta;
+        if (has("yellow")) return YellowTerracotta;
+        if (has("brown")) return BrownTerracotta;
+        if (has("red_")) return RedTerracotta;
+        if (has("light_gray") || has("silver")) return LightGrayTerracotta;
+        return Terracotta;
+    }
+    if (has("mossy_cobblestone")) return MossyCobble;
+    if (has("deepslate")) return Deepslate;
+    if (has("cobblestone")) return Cobble;
+    if (has("andesite")) return Andesite;
+    if (has("diorite")) return Diorite;
+    if (has("granite")) return Granite;
+    if (has("tuff")) return Tuff;
+    if (name == "calcite") return Calcite;
+    if (name == "dripstone_block") return Dripstone;
+    if (has("basalt")) return Basalt;
+    if (name == "blue_ice") return BlueIce;
+    if (name == "packed_ice") return PackedIce;
+    if (name == "ice" || name == "frosted_ice") return Ice;
+    return 0;
+}
 
 float tintedAverage(const std::vector<uint8_t>& layers, int layer) noexcept {
     const size_t bytes = static_cast<size_t>(kSize) * kSize * 4;
@@ -91,24 +191,30 @@ std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string&
     std::vector<uint8_t> out(kBytes * kLayers, 255);
     noiseLayer(Flat, out.data());
 
-    static const char* const kNames[kLayers] = {"",     "grass_top",         "grass_side", "dirt",      "stone",
-                                                "sand", "snow",              "grass_side_snowed", "leaves_oak"};
-    const auto packs = worldDir.empty() ? std::vector<std::string>{} : pack::activePackDirs(worldDir);
+    const Index custom = indexBelow(fs::path(textureDir) / "custom");
+    const Index shipped = indexBelow(textureDir);
+    std::vector<Index> packs;
+    if (!worldDir.empty()) {
+        for (const auto& dir : pack::activePackDirs(worldDir)) {
+            packs.push_back(indexBelow(fs::path(dir) / "textures" / "blocks"));
+        }
+    }
     int fromCustom = 0, fromPack = 0, fromMod = 0, made = 0;
     for (int layer = 1; layer < kLayers; ++layer) {
         uint8_t* target = out.data() + kBytes * static_cast<size_t>(layer);
+        const char* name = kSources[layer].file;
         pack::Image img;
         // Your own files first, then the active resource packs, then the ones shipped with the mod.
-        if (findBelow(fs::path(textureDir) / "custom", kNames[layer], img)) {
+        if (load(custom, name, img)) {
             ++fromCustom;
         } else {
             bool found = false;
-            for (const auto& dir : packs) {
-                if ((found = findBelow(fs::path(dir) / "textures" / "blocks", kNames[layer], img))) break;
+            for (const auto& index : packs) {
+                if ((found = load(index, name, img))) break;
             }
             if (found) {
                 ++fromPack;
-            } else if (findBelow(textureDir, kNames[layer], img)) {
+            } else if (load(shipped, name, img)) {
                 ++fromMod;
             } else {
                 noiseLayer(layer, target);
