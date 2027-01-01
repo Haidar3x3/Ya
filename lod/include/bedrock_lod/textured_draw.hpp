@@ -4,6 +4,7 @@
 // The way the game's draws are recognised follows IsoScreenshots (MIT), third_party/isoscreenshots.
 #include "bedrock_lod/lod_renderer.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace bedrock_lod::textured {
@@ -20,6 +21,8 @@ bool beginFrame(const std::string& worldDir, const std::string& packs, double ca
 /// Stand-ins for the game's tessellator that only collect the quads.
 const TessellatorFns& captureFns();
 void publish();
+/// Per-chunk LOD opacity (ChunkFader::texels), read by the next draws.
+void setFade(const uint8_t* texels);
 /// Keeps drawing the last published quads this frame.
 void keepAlive();
 /// True when the draw can follow the camera, so published quads may be reused.

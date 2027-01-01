@@ -15,6 +15,7 @@
 #include "bedrock_lod/seed_probe.hpp"
 #include "bedrock_lod/rebuild_gate.hpp"
 #include "bedrock_lod/view_cull.hpp"
+#include "bedrock_lod/chunk_fade.hpp"
 #include "bedrock_lod/terrain_density.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/chunk_cache.hpp"
@@ -3041,6 +3042,20 @@ void testBlockTexturesAndTrees() {
           "only clearly hidden sections are skipped, and none when looking down");
     check(chunkWithinGameView(60, 0, 20, 128) && !chunkWithinGameView(60, 0, 150, 128),
           "high in the air the LOD stays under chunks the game cannot draw");
+
+    auto fader = std::make_unique<ChunkFader>();
+    LoadedChunkGrid real;
+    real.reset(0, 0);
+    real.mark(2, 3);
+    auto frame = real;
+    fader->apply(frame, 0.1f);
+    const bool stillThere = !frame.contains(2, 3) && fader->texels[3 * 64 + 2] < 255 && fader->texels[3 * 64 + 2] > 0;
+    for (int i = 0; i < 12; ++i) frame = real, fader->apply(frame, 0.1f);
+    const bool gone = frame.contains(2, 3) && fader->texels[3 * 64 + 2] == 0;
+    frame.reset(0, 0);
+    fader->apply(frame, 0.1f);
+    check(stillThere && gone && fader->texels[3 * 64 + 2] > 0 && fader->texels[3 * 64 + 2] < 255,
+          "a chunk's LOD dissolves out when the real one arrives and back in when it leaves");
 
     // The sliders decide which level is used where.
     LodConfig cfg;

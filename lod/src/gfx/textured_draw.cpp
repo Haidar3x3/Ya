@@ -4,6 +4,7 @@
 
 #include "bedrock_lod/tex_layers.hpp"
 
+#include <array>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
@@ -223,6 +224,8 @@ layout(location = 4) in highp float aDepth;
 layout(location = 5) in lowp vec4 aShade;
 layout(location = 6) in mediump vec2 aLayers;
 flat out ivec2 vLayers;
+uniform highp vec2 uBase;  // build camera, modulo the fade map's width
+out highp vec3 vFade;      // world x, z for the fade map, and distance from the camera
 uniform highp mat4 uViewProj;
 uniform highp vec3 uShift;
 uniform highp vec3 uOrigin;
@@ -238,6 +241,10 @@ void main() {
     int face = int(aInfo.y + 0.5);
     vUv = (face <= 1 || face == 7) ? w.xz : vec2((face <= 3 || face == 6) ? w.x : w.z, aDepth);
     vLayers = ivec2(aLayers + 0.5);
+    // Walls on a chunk edge belong to the chunk behind their face.
+    highp vec2 inward = face == 2 ? vec2(0.0, 0.05) : face == 3 ? vec2(0.0, -0.05)
+                      : face == 4 ? vec2(0.05, 0.0) : face == 5 ? vec2(-0.05, 0.0) : vec2(0.0);
+    vFade = vec3(aPos.xz / 1.004 + uBase + inward, length(aPos.xz));
     vDepth = aDepth;
     vAlbedo = aAlbedo.rgb;
     vTop = aTop.rgb;
@@ -259,8 +266,20 @@ in highp vec2 vUv;
 in highp float vDepth;
 flat in ivec3 vInfo;
 flat in ivec2 vLayers;
+uniform mediump sampler2D uFade;
+in highp vec3 vFade;
 out vec4 oColour;
 void main() {
+    // Dissolve in a 4x4 dither. Far chunks are left alone: the map wraps every 64.
+    if (vFade.z < 470.0) {
+        float opacity = texelFetch(uFade, ivec2(floor(vFade.xy / 16.0)) & 63, 0).r;
+        if (opacity < 0.999) {
+            ivec2 p = ivec2(gl_FragCoord.xy) & 3;
+            int x = p.x ^ p.y;
+            int rank = ((x & 1) << 3) | ((p.y & 1) << 2) | (x & 2) | ((p.y & 2) >> 1);
+            if (opacity <= (float(rank) + 0.5) / 16.0) discard;
+        }
+    }
     int look = vInfo.x, face = vInfo.y;
     bool steep = vInfo.z == 1;
     bool side = face >= 2 && face < 6;
@@ -307,6 +326,9 @@ void main() {
 
 GLuint gProg = 0, gVao = 0, gVbo = 0, gIbo = 0, gTex = 0;
 GLint gUViewProj = -1, gUShift = -1, gUOrigin = -1, gUFog = -1, gUGrass = -1, gULeaf = -1;
+GLint gUBase = -1, gUFade = -1;
+GLuint gFadeTex = 0;
+std::array<uint8_t, 64 * 64> gFade = [] { std::array<uint8_t, 64 * 64> a{}; a.fill(255); return a; }();  // guarded by gMutex
 float gGrassAvg = 0.576f, gLeafAvg = 0.55f;
 size_t gIndexed = 0;
 
@@ -355,6 +377,9 @@ bool makeObjects() {
     gUFog = glGetUniformLocation(p, "uFog");
     gUGrass = glGetUniformLocation(p, "uGrassAvg");
     gULeaf = glGetUniformLocation(p, "uLeafAvg");
+    gUBase = glGetUniformLocation(p, "uBase");
+    gUFade = glGetUniformLocation(p, "uFade");
+    glGenTextures(1, &gFadeTex);
     glGenVertexArrays(1, &gVao);
     glGenBuffers(1, &gVbo);
     glGenBuffers(1, &gIbo);
@@ -399,6 +424,7 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
     std::vector<uint8_t> layers;
     double cam[3];
     float fog[3];
+    std::array<uint8_t, 64 * 64> fade;
     {
         std::lock_guard<std::mutex> lock(gMutex);
         // Nothing new for a while means the LOD is switched off or in another dimension.
@@ -412,6 +438,7 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
         }
         std::memcpy(cam, gCam, sizeof cam);
         std::memcpy(fog, gFog, sizeof fog);
+        fade = gFade;
         if (gLayersDirty) {
             layers = gLayers;
             gLayersDirty = false;
@@ -500,6 +527,22 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
             glUniform1f(gULeaf, gLeafAvg);
             glBindTexture(GL_TEXTURE_2D_ARRAY, gTex);
             glBindSampler(0, 0);
+            // The fade map sits on unit 1; whatever the game had there is put back.
+            glActiveTexture(GL_TEXTURE1);
+            GLint fadeBound = 0, fadeSampler = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &fadeBound);
+            glGetIntegerv(GL_SAMPLER_BINDING, &fadeSampler);
+            glBindSampler(1, 0);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glBindTexture(GL_TEXTURE_2D, gFadeTex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 64, 64, 0, GL_RED, GL_UNSIGNED_BYTE, fade.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glUniform1i(gUFade, 1);
+            auto base = [](double v) { return static_cast<float>(v - std::floor(v / 1024.0) * 1024.0); };
+            glUniform2f(gUBase, base(cam[0]), base(cam[2]));
             glUniformMatrix4fv(gUViewProj, 1, GL_FALSE, joined);
             glUniform3f(gUShift, shift[0], shift[1], shift[2]);
             // Camera position within one block, so textures stay fixed to the world.
@@ -510,6 +553,9 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
             // Depth test, depth write and depth direction stay as the game set them for terrain.
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(quads * 6), GL_UNSIGNED_INT, nullptr);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(fadeBound));
+            glBindSampler(1, static_cast<GLuint>(fadeSampler));
+            glActiveTexture(GL_TEXTURE0);
         }
     } else {
         gBroken = true;
@@ -722,6 +768,11 @@ const TessellatorFns& captureFns() {
     }();
     gBuilding.clear();
     return fns;
+}
+
+void setFade(const uint8_t* texels) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    std::copy(texels, texels + gFade.size(), gFade.begin());
 }
 
 void publish() {

@@ -1,6 +1,7 @@
 #include <chrono>
 #include <fstream>
 #include <algorithm>
+#include "bedrock_lod/chunk_fade.hpp"
 #include "bedrock_lod/rebuild_gate.hpp"
 #include "bedrock_lod/pack_colors.hpp"
 #include "bedrock_lod/textured_draw.hpp"
@@ -355,7 +356,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.19.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.20.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -756,7 +757,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.19.0 (MC 1.26.71.1) All block textures, new trees, slabs, stairs, plants, fewer holes and seams.")
+        .description("v2.20.0 (MC 1.26.71.1) Chunks fade between LOD and real terrain.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -1218,6 +1219,17 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     }
     if (const std::string lines = textured::takeLog(); !lines.empty()) {
         BedrockHooks::instance().appendDiagLog(lines);
+    }
+#endif
+
+#if defined(__ANDROID__)
+    // Chunks dissolve into the real ones instead of vanishing. Needs the textured shader.
+    if (textures && hasGrid) {
+        static ChunkFader fader;
+        static double lastFadeMs = now;
+        fader.apply(mLoadedGrid, static_cast<float>((now - lastFadeMs) / 1000.0));
+        lastFadeMs = now;
+        textured::setFade(fader.texels.data());
     }
 #endif
 
