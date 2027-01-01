@@ -6,6 +6,10 @@
 #include <cmath>
 #include <filesystem>
 
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#endif
+
 namespace bedrock_lod {
 
 LodManager::LodManager(const LodConfig& config)
@@ -628,6 +632,12 @@ std::shared_ptr<const LodSectionData> LodManager::fetchOrDownsampleSection(const
                 for (int i = 0; i < kSectionCells * kSectionCells; ++i) {
                     if (!realPart.columns[i].spans.empty()) {
                         gen->columns[i] = std::move(realPart.columns[i]);
+                        // Real blocks replace the invented tree standing there.
+                        const int step = blockStepForLevel(pos.level);
+                        auto& list = gen->trees;
+                        list.erase(std::remove_if(list.begin(), list.end(), [&](const trees::Instance& t) {
+                                       return (t.x / step) * kSectionCells + t.z / step == i;
+                                   }), list.end());
                     }
                 }
                 gen->hasWater = gen->hasWater || realPart.hasWater;
@@ -651,6 +661,10 @@ std::shared_ptr<const LodSectionData> LodManager::fetchOrDownsampleSection(const
 }
 
 void LodManager::workerLoop() {
+#if defined(__ANDROID__)
+    // Building terrain must never take a core away from the game's own render thread.
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
     while (mRunning.load(std::memory_order_relaxed)) {
         BuildJob job{};
         {

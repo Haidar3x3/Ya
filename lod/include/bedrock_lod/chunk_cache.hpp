@@ -17,7 +17,7 @@ namespace bedrock_lod {
 /// Uses compact RLE + little-endian framing + FNV-1a 32-bit integrity checksum.
 namespace lod_codec {
     constexpr uint32_t kMagic = 0x444F4C42u; // 'BLOD'
-    constexpr uint16_t kVersion = 2;
+    constexpr uint16_t kVersion = 3;
 
     uint32_t fnv1a32(const uint8_t* data, size_t size) noexcept;
     std::vector<uint8_t> encodeSection(const LodSectionData& section);

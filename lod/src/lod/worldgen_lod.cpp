@@ -845,211 +845,104 @@ void sampleWithCache(const ClimateSnapshot& snap, LatticeNodeCache* cache, int w
     }
 }
 
-struct TreeCrownSample {
-    bool active{false};  // this column has leaves
-    bool trunk{false};   // ... and the trunk
-    int  bottom{0}, top{0};  // world Y of the leaves (top exclusive)
-    int  trunkTop{0};
-    Rgb  canopyRgb{};
-    uint8_t leafTex{0}, logTex{0};
+struct ForestKind {
+    int densityPct{0};
+    trees::Species species{trees::Species::Oak};
+    bool autumn{false};  // poplars: red, orange or yellow
 };
 
-enum class TreeShape { Round, Cone, Flat, Jungle, Dome };
-
-// The leaves of one column of a tree of trunk height h, as heights above the ground at the trunk.
-// (dx, dz) is the offset from the trunk; false = no leaves there.
-bool crownColumn(TreeShape shape, int h, int dx, int dz, int& lo, int& hi) noexcept {
-    const int ax = std::abs(dx), az = std::abs(dz);
-    const int ring = std::max(ax, az);
-    const bool corner = ax == az;
-    switch (shape) {
-        case TreeShape::Round:  // oak, birch: two wide layers, two narrow ones on top
-            if (ring > 2 || (ring == 2 && corner)) return false;
-            lo = h - 2;
-            hi = ring == 2 ? h : (ring == 1 && corner ? h + 1 : h + 2);
-            return true;
-        case TreeShape::Cone:  // spruce: a tapering spire
-            if (ring > 2 || (ring == 2 && corner)) return false;
-            lo = std::max(2, h / 3);
-            hi = ring == 0 ? h + 2 : ring == 1 ? (corner ? h - 3 : h - 1) : lo + 2;
-            return hi > lo;
-        case TreeShape::Flat:  // acacia: a thin wide disc
-            if (ax + az > 4) return false;
-            lo = h - 1;
-            hi = ax + az <= 2 ? h + 1 : h;
-            return true;
-        case TreeShape::Jungle:
-            if (ax * ax + az * az > 10) return false;
-            lo = h - 2;
-            hi = ring <= 1 ? h + 2 : h;
-            return true;
-        case TreeShape::Dome:  // cherry, dark oak: broad and low
-            if (ax * ax + az * az > 10) return false;
-            lo = ring <= 1 ? h - 2 : h - 1;
-            hi = ring <= 1 ? h + 2 : h + 1;
-            return true;
+ForestKind forestKind(int biomeId, bool isForest) noexcept {
+    using S = trees::Species;
+    switch (biomeId) {
+        case jungle: case jungle_hills: case modified_jungle: case bamboo_jungle: case bamboo_jungle_hills:
+            return {62, S::Jungle};
+        case jungle_edge: case modified_jungle_edge: return {36, S::Jungle};
+        case dark_forest: case dark_forest_hills: return {68, S::DarkOak};
+        case taiga: case taiga_hills: case taiga_mountains: case giant_tree_taiga: case giant_tree_taiga_hills:
+        case giant_spruce_taiga: case giant_spruce_taiga_hills: case snowy_taiga: case snowy_taiga_hills:
+        case snowy_taiga_mountains: case grove:
+            return {50, S::Spruce};
+        case dappled_forest: return {52, S::Birch, true};
+        case cherry_grove: return {30, S::Cherry};
+        case birch_forest: case birch_forest_hills: case tall_birch_forest: case tall_birch_hills:
+            return {48, S::Birch};
+        case forest: case flower_forest: case wooded_hills: case wooded_mountains: return {46, S::Oak};
+        case pale_garden: return {52, S::PaleOak};
+        case savanna: case savanna_plateau: case shattered_savanna: case shattered_savanna_plateau:
+            return {16, S::Acacia};
+        case swamp: case swamp_hills: return {28, S::SwampOak};
+        case mangrove_swamp: return {40, S::Mangrove};
+        case plains: case sunflower_plains: case meadow: return {3, S::Oak};
+        default: return {isForest ? 40 : 0, S::Oak};
     }
-    return false;
 }
 
-// Deterministic jittered-grid trees: one trunk and species-shaped crown per chosen cell (LOD0 only).
-template <class GroundAt>
-TreeCrownSample sampleTreeCrown(
-    LodLevel level, int biomeId, bool isForest, bool isFrozen,
-    int surfaceY, uint32_t seedHash, int wx, int wz, GroundAt&& groundAt) noexcept
-{
-    TreeCrownSample out{};
-    if (level > LodLevel::Lod0 || isFrozen || surfaceY < 58 || surfaceY > 152) {
-        return out;
+// One tree at most per 7x7 cell of the world, the same at every detail level.
+uint32_t trunkAt(int cx, int cz, uint32_t seedHash, int& tx, int& tz) noexcept {
+    const uint32_t h = hashCoord(cx, cz, seedHash ^ 0xBEEF42u);
+    tx = cx * 7 + 1 + static_cast<int>((h >> 8) % 5u);
+    tz = cz * 7 + 1 + static_cast<int>((h >> 12) % 5u);
+    return h;
+}
+
+bool treeInCell(int cx, int cz, uint32_t seedHash, const ForestKind& kind, int biomeId, int ground,
+                trees::Instance& out) noexcept {
+    int tx = 0, tz = 0;
+    const uint32_t h = trunkAt(cx, cz, seedHash, tx, tz);
+    if (static_cast<int>(h % 100u) >= kind.densityPct) return false;
+    if (ground < 62 || ground > 152) return false;
+
+    out.species = kind.species;
+    // Forests mix in birches and the odd tall branching oak.
+    if (kind.species == trees::Species::Oak) {
+        const uint32_t pick = (h >> 24) % 10u;
+        if (pick == 0) out.species = trees::Species::FancyOak;
+        else if (pick <= 2 && biomeId != plains) out.species = trees::Species::Birch;
     }
-
-    int densityPct = 0;
-    int minH = 4, extraH = 3;
-    TreeShape shape = TreeShape::Round;
-    Rgb leafRgb{72, 114, 52};
-    uint8_t leafTex = tex::Leaves, logTex = tex::LogOak;
-    bool autumn = false;  // poplars: red, orange or yellow
-
-    switch (biomeId) {
-        case jungle:
-        case jungle_hills:
-        case modified_jungle:
-        case bamboo_jungle:
-        case bamboo_jungle_hills:
-            densityPct = 62; minH = 7; extraH = 4; shape = TreeShape::Jungle;
-            leafTex = tex::LeavesJungle; logTex = tex::LogJungle;
-            break;
-        case jungle_edge:
-        case modified_jungle_edge:
-            densityPct = 36; minH = 6; shape = TreeShape::Jungle;
-            leafTex = tex::LeavesJungle; logTex = tex::LogJungle;
-            break;
-        case dark_forest:
-        case dark_forest_hills:
-            densityPct = 68; minH = 5; extraH = 2; shape = TreeShape::Dome;
-            leafTex = tex::LeavesDarkOak; logTex = tex::LogDarkOak;
-            break;
-        case taiga:
-        case taiga_hills:
-        case taiga_mountains:
-        case giant_tree_taiga:
-        case giant_tree_taiga_hills:
-        case giant_spruce_taiga:
-        case giant_spruce_taiga_hills:
-        case snowy_taiga:
-        case snowy_taiga_hills:
-        case snowy_taiga_mountains:
-        case grove:
-            densityPct = 50; minH = 6; extraH = 4; shape = TreeShape::Cone;
-            leafTex = tex::LeavesSpruce; logTex = tex::LogSpruce;
-            break;
-        case dappled_forest:
-            densityPct = 52; minH = 5;
-            logTex = tex::LogBirch;
-            autumn = true;  // colour is picked per tree below
-            break;
-        case cherry_grove:
-            densityPct = 34; minH = 4; shape = TreeShape::Dome;
-            leafRgb = {226, 168, 192};
-            leafTex = tex::LeavesCherry; logTex = tex::LogCherry;
-            break;
-        case birch_forest:
-        case birch_forest_hills:
-        case tall_birch_forest:
-        case tall_birch_hills:
-            densityPct = 48; minH = 5;
-            leafTex = tex::LeavesBirch; logTex = tex::LogBirch;
-            break;
-        case forest:
-        case flower_forest:
-        case wooded_hills:
-        case wooded_mountains:
-            densityPct = 46;
-            break;
-        case pale_garden:
-            densityPct = 52; minH = 5; shape = TreeShape::Dome;
-            leafRgb = {112, 120, 108};
-            leafTex = tex::LeavesPaleOak; logTex = tex::LogPaleOak;
-            break;
-        case savanna:
-        case savanna_plateau:
-        case shattered_savanna:
-        case shattered_savanna_plateau:
-            densityPct = 16; minH = 4; extraH = 2; shape = TreeShape::Flat;
-            leafTex = tex::LeavesAcacia; logTex = tex::LogAcacia;
-            break;
-        case swamp:
-        case swamp_hills:
-            densityPct = 28;
-            break;
-        case mangrove_swamp:
-            densityPct = 40; minH = 5;
-            leafTex = tex::LeavesMangrove; logTex = tex::LogMangrove;
-            break;
-        case plains:
-        case sunflower_plains:
-        case meadow:
-            densityPct = 3;
-            break;
-        default:
-            if (isForest) densityPct = 40;
-            break;
-    }
-
-    if (densityPct <= 0) return out;
+    out.height = static_cast<uint8_t>(trees::minHeight(out.species) +
+                                      static_cast<int>((h >> 16) % static_cast<uint32_t>(trees::extraHeight(out.species))));
+    out.variant = static_cast<uint8_t>((h >> 20) & 3u);
+    out.y = static_cast<int16_t>(ground + 1);
 
     // Real leaf colours: biome tint, except the leaves that have their own.
-    if (biomeId != cherry_grove && biomeId != pale_garden) {
+    Rgb rgb{};
+    if (biomeId == cherry_grove) rgb = {226, 168, 192};
+    else if (biomeId == pale_garden) rgb = {112, 120, 108};
+    else if (kind.autumn) {
+        const uint32_t pick = (h >> 22) % 3u;
+        rgb = pick == 0 ? Rgb{150, 52, 40} : pick == 1 ? Rgb{200, 112, 36} : Rgb{204, 168, 50};
+    } else {
         Rgb grass{}, leaves{};
         biomeTint(biomeId, grass, leaves);
-        if (leafTex == tex::LeavesSpruce) leaves = {0x61, 0x99, 0x61};
-        if (leafTex == tex::LeavesBirch) leaves = {0x80, 0xA7, 0x55};
-        leafRgb = tinted(leaves, kLeafGrey);
+        if (out.species == trees::Species::Spruce) leaves = {0x61, 0x99, 0x61};
+        if (out.species == trees::Species::Birch) leaves = {0x80, 0xA7, 0x55};
+        rgb = tinted(leaves, kLeafGrey);
     }
+    out.r = static_cast<uint8_t>(rgb.r), out.g = static_cast<uint8_t>(rgb.g), out.b = static_cast<uint8_t>(rgb.b);
+    return true;
+}
 
-    constexpr int kCell = 7;
-    const int baseCX = floorDivInt(wx, kCell);
-    const int baseCZ = floorDivInt(wz, kCell);
-
-    for (int ox = -1; ox <= 1; ++ox) {
-        for (int oz = -1; oz <= 1; ++oz) {
-            const int cx = baseCX + ox;
-            const int cz = baseCZ + oz;
-            const uint32_t h = hashCoord(cx, cz, seedHash ^ 0xBEEF42u);
-            if (static_cast<int>(h % 100u) >= densityPct) continue;
-
-            const int tx = cx * kCell + 1 + static_cast<int>((h >> 8) % 5u);
-            const int tz = cz * kCell + 1 + static_cast<int>((h >> 12) % 5u);
-            const int height = minH + static_cast<int>((h >> 16) % static_cast<uint32_t>(extraH));
-            int lo = 0, hi = 0;
-            const bool trunk = wx == tx && wz == tz;
-            if (!crownColumn(shape, height, wx - tx, wz - tz, lo, hi)) continue;
-
-            // The whole tree stands on the ground under its trunk, so it stays one shape on slopes.
-            const int base = trunk ? surfaceY : groundAt(tx, tz);
-            if (base < 62) continue;
-            const int bottom = std::max(base + 1 + lo, surfaceY + 1);
-            const int top = base + 1 + hi;
-            if (top <= bottom) continue;
-            if (trunk) {
-                out.trunk = true;
-                out.trunkTop = base + height;
-                out.logTex = logTex;
-            }
-            const bool highest = !out.active || top > out.top;
-            out.bottom = out.active ? std::min(out.bottom, bottom) : bottom;
-            out.active = true;
-            if (!highest) continue;
-            out.top = top;
-            out.leafTex = leafTex;
-            if (autumn) {
-                const uint32_t pick = (h >> 20) % 3u;
-                leafRgb = pick == 0 ? Rgb{150, 52, 40} : pick == 1 ? Rgb{200, 112, 36} : Rgb{204, 168, 50};
-            }
-            out.canopyRgb = leafRgb;
-        }
+// A few ground plants per biome, sparse enough to stay cheap.
+uint16_t plantFor(int biomeId, int wx, int wz, uint32_t seedHash) noexcept {
+    const uint32_t h = hashCoord(wx, wz, seedHash ^ 0x51AB7u);
+    const int roll = static_cast<int>(h % 1000u);
+    const auto id = [](const char* name) { return tex::decorTexture(name); };
+    switch (biomeId) {
+        case cherry_grove: return roll < 220 ? id("pink_petals") : 0;
+        case plains: case sunflower_plains: case meadow:
+            return roll < 70 ? id("short_grass") : roll < 78 ? id("poppy") : roll < 86 ? id("dandelion") : 0;
+        case flower_forest:
+            return roll < 40 ? id("poppy") : roll < 80 ? id("dandelion") : roll < 110 ? id("allium") : 0;
+        case forest: case wooded_hills: case birch_forest: case birch_forest_hills:
+            return roll < 50 ? id("leaf_litter") : roll < 80 ? id("short_grass") : 0;
+        case taiga: case taiga_hills: case giant_tree_taiga: case giant_spruce_taiga:
+            return roll < 80 ? id("fern") : 0;
+        case jungle: case jungle_hills: case jungle_edge: case bamboo_jungle: return roll < 100 ? id("fern") : 0;
+        case savanna: case savanna_plateau: return roll < 90 ? id("short_grass") : 0;
+        case desert: case badlands: case wooded_badlands_plateau: return roll < 12 ? id("deadbush") : 0;
+        case swamp: case swamp_hills: return roll < 60 ? id("waterlily") : 0;
+        default: return 0;
     }
-    return out;
 }
 
 } // namespace
@@ -1230,7 +1123,6 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
     };
 
     std::vector<SampleCell> grid(static_cast<size_t>(gridW * gridW));
-    std::unordered_map<uint64_t, int> trunkGround;  // ground height under each tree met
     auto isMountainPeakBiome = [](int b) noexcept -> bool {
         return b == jagged_peaks || b == frozen_peaks || b == snowy_slopes ||
                b == stony_peaks || b == grove || b == mountains || b == wooded_mountains;
@@ -1284,6 +1176,9 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
     // preserves subtle biome & slope detail while still enabling strong greedy merging.
     const int qStep = (pos.level == LodLevel::Lod0) ? 2 : 4;
 
+    std::array<int, kSectionCells * kSectionCells> colY{}, colBiome{};
+    std::array<bool, kSectionCells * kSectionCells> colForest{}, colBare{};
+
     for (int x = 0; x < kSectionCells; ++x) {
         const int wx = baseX + x * step + step / 2;
         const int cxGrid = x + samplePad;
@@ -1334,29 +1229,11 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
 
             onCliff = slope >= 1.45f;  // no trees on a cliff face
 
-            TreeCrownSample crown;
-            if (!onCliff && (snap->generatorType == 2 || surfaceY >= kSeaLevel - 4)) {
-                crown = sampleTreeCrown(pos.level, sc.biome, sc.forest, sc.frozen, surfaceY, snap->seedHash, wx, wz,
-                                        [&](int tx, int tz) {
-                                            if (snap->generatorType == 2) return surfaceY;
-                                            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
-                                                                 static_cast<uint32_t>(tz);
-                                            const auto found = trunkGround.find(key);
-                                            if (found != trunkGround.end()) return found->second;
-                                            const int y = std::clamp(snap->terrain->surfaceY(tx, tz), -60, 256);
-                                            trunkGround.emplace(key, y);
-                                            return y;
-                                        });
-            }
-            // Trees only on land; swamp water keeps its surface.
-            const bool hasCanopy = crown.active && (snap->generatorType == 2 || surfaceY >= kSeaLevel);
-            if (hasCanopy && !crown.trunk) {
-                // Forest floor underneath canopy stays slightly shaded.
-                r = static_cast<int>(r * 0.90f);
-                g = static_cast<int>(g * 0.92f);
-                b = static_cast<int>(b * 0.90f);
-            }
-
+            const size_t ci = static_cast<size_t>(x * kSectionCells + z);
+            colY[ci] = surfaceY;
+            colBiome[ci] = sc.biome;
+            colForest[ci] = sc.forest;
+            colBare[ci] = onCliff || sc.frozen;
             const uint8_t cr = static_cast<uint8_t>((std::clamp(r, 0, 255) / qStep) * qStep);
             const uint8_t cg = static_cast<uint8_t>((std::clamp(g, 0, 255) / qStep) * qStep);
             const uint8_t cb = static_cast<uint8_t>((std::clamp(b, 0, 255) / qStep) * qStep);
@@ -1365,6 +1242,13 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
             col.spans.clear();
             col.groundTex = sc.rgb.tex;
             col.leafTex = 0;
+            col.decorTex = 0;
+            if (pos.level == LodLevel::Lod0 && !onCliff && !sc.frozen && surfaceY >= kSeaLevel - 2) {
+                const uint16_t plant = plantFor(sc.biome, wx, wz, snap->seedHash);
+                // Lily pads float; everything else needs dry ground.
+                if (plant && (tex::flatDecor(plant) && sc.biome == swamp ? surfaceY < kSeaLevel : surfaceY >= kSeaLevel))
+                    col.decorTex = plant;
+            }
 
             if (snap->generatorType != 2 && surfaceY < kSeaLevel) {
                 const int depth = kSeaLevel - surfaceY;
@@ -1393,24 +1277,30 @@ LodSectionData WorldGenLod::generateSection(const SectionPos& pos, int biomeBlen
                                                             BlockMaterialClass::OpaqueSolid, 0, 10, 0));
                 }
             } else {
-                int solidTop = surfaceY;
-                uint8_t solidR = cr, solidG = cg, solidB = cb;
-                if (hasCanopy) {
-                    col.leafTex = crown.leafTex;
-                    col.spans.push_back(FullDataPoint::make(crown.canopyRgb.r, crown.canopyRgb.g, crown.canopyRgb.b,
-                                                            crown.bottom, crown.top - crown.bottom,
-                                                            BlockMaterialClass::Foliage, 0, 15, kDataFlagFoliage));
-                    if (crown.trunk) {
-                        // The trunk is the ground column grown upwards, textured as the log.
-                        solidTop = crown.trunkTop;
-                        col.groundTex = crown.logTex;
-                        solidR = 104, solidG = 80, solidB = 52;
-                        surfaceFlags = 0;
-                    }
-                }
-                const int spanH = std::max(2, solidTop - kMinWorldY + 1);
-                col.spans.push_back(FullDataPoint::make(solidR, solidG, solidB, kMinWorldY, spanH,
-                                                        BlockMaterialClass::OpaqueSolid, 0, hasCanopy ? 12 : 15, surfaceFlags));
+                const int spanH = std::max(2, surfaceY - kMinWorldY + 1);
+                col.spans.push_back(FullDataPoint::make(cr, cg, cb, kMinWorldY, spanH,
+                                                        BlockMaterialClass::OpaqueSolid, 0, 15, surfaceFlags));
+            }
+        }
+    }
+
+    // Trees stand on the ground that is drawn, out to the third detail level.
+    if (pos.level <= LodLevel::Lod2) {
+        const int span = kSectionCells * step;
+        for (int cx = floorDivInt(baseX, 7); cx <= floorDivInt(baseX + span - 1, 7); ++cx) {
+            for (int cz = floorDivInt(baseZ, 7); cz <= floorDivInt(baseZ + span - 1, 7); ++cz) {
+                int tx = 0, tz = 0;
+                trunkAt(cx, cz, snap->seedHash, tx, tz);
+                if (tx < baseX || tx >= baseX + span || tz < baseZ || tz >= baseZ + span) continue;
+                const size_t ci = static_cast<size_t>(((tx - baseX) / step) * kSectionCells + (tz - baseZ) / step);
+                if (colBare[ci]) continue;
+                trees::Instance tree;
+                if (!treeInCell(cx, cz, snap->seedHash, forestKind(colBiome[ci], colForest[ci]), colBiome[ci],
+                                colY[ci], tree)) continue;
+                tree.x = static_cast<int16_t>(tx - baseX);
+                tree.z = static_cast<int16_t>(tz - baseZ);
+                section.trees.push_back(tree);
+                section.at((tx - baseX) / step, (tz - baseZ) / step).decorTex = 0;
             }
         }
     }

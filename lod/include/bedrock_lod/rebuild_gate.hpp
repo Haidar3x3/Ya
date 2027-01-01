@@ -8,7 +8,7 @@ struct RebuildGate {
     static constexpr double kMaxMove = 1.5;    // blocks; the shader corrects for this much
     static constexpr float  kMaxTurn = 0.996f; // cosine of about 5 degrees
     static constexpr float  kMaxPitch = 5.0f;  // degrees
-    static constexpr double kMaxAgeMs = 200.0; // picks up chunk loads, fog, settings
+    static constexpr double kMaxAgeMs = 1500.0; // fog and settings; chunk loads count as 'changed'
     static constexpr float  kFovPad = 1.2f;    // build a bit wider than the screen
 
     double x{0}, y{0}, z{0}, builtAt{-1.0e18};

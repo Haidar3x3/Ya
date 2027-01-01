@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.18.0 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.19.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -40,6 +40,7 @@ set(LOD_CORE_SOURCES
     src/lod/save_reader.cpp
     src/lod/pack_colors.cpp
     src/lod/tex_layers.cpp
+    src/lod/tree_models.cpp
     src/hooks/bedrock_hooks.cpp
     src/mod.cpp
 )

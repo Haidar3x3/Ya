@@ -69,6 +69,62 @@ void putLayer(const pack::Image& img, int layer, uint8_t* dst) {
     }
 }
 
+struct TableTexture {
+    const char* file;
+    uint8_t r, g, b, cutout;
+};
+struct TableBlock {
+    const char* name;
+    uint16_t top, side;
+};
+#include "block_table.inc"
+constexpr int kTableTextureCount = static_cast<int>(sizeof(kTableTextures) / sizeof(kTableTextures[0]));
+constexpr int kTableBlockCount = static_cast<int>(sizeof(kTableBlocks) / sizeof(kTableBlocks[0]));
+
+const TableBlock* findBlock(std::string_view name) noexcept {
+    if (name.rfind("minecraft:", 0) == 0) name.remove_prefix(10);
+    const auto* end = kTableBlocks + kTableBlockCount;
+    const auto* it = std::lower_bound(kTableBlocks, end, name,
+                                      [](const TableBlock& b, std::string_view n) { return std::string_view(b.name) < n; });
+    return it != end && name == it->name ? it : nullptr;
+}
+
+// Shapes that are neither a cube nor a plant: too thin or small to show in the distance.
+bool thinShape(std::string_view name) noexcept {
+    const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    const auto ends = [&](std::string_view part) {
+        return name.size() >= part.size() && name.substr(name.size() - part.size()) == part;
+    };
+    return has("button") || has("pressure_plate") || has("torch") || has("_sign") || has("lever") ||
+           has("banner") || has("_head") || has("skull") || has("candle") || has("rail") || has("wire") ||
+           has("carpet") || has("pot") || has("fence") || ends("_wall") || has("pane") || has("door") ||
+           has("chain") || has("_bars") || has("ladder") || ends("bed") || has("cake") || has("frame") ||
+           has("portal") || has("fire") || has("coral_fan") || name == "lantern" || name == "soul_lantern" ||
+           name == "air" || name == "barrier" || name == "structure_void" || name == "string";
+}
+
+// Grey plant textures the game colours per biome.
+bool greyPlant(std::string_view file) noexcept {
+    const auto has = [&](std::string_view part) { return file.find(part) != std::string_view::npos; };
+    return has("tallgrass") || has("short_grass") || has("fern") || has("vine") || has("waterlily") ||
+           has("double_plant_grass");
+}
+
+void putTableLayer(const pack::Image& img, const TableTexture& tex, uint8_t* dst) {
+    const int side = std::min(img.w, img.h);
+    const bool grey = greyPlant(tex.file);
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const uint8_t* p = img.rgba.data() + (static_cast<size_t>(y * side / kSize) * img.w + x * side / kSize) * 4;
+            uint8_t* o = dst + (y * kSize + x) * 4;
+            const bool hole = p[3] < 128;
+            o[0] = hole ? tex.r : p[0], o[1] = hole ? tex.g : p[1], o[2] = hole ? tex.b : p[2];
+            // Alpha: 0 hole (plants), 64 plain, 255 takes the biome colour.
+            o[3] = grey ? (hole ? 0 : 255) : (hole && tex.cutout ? 0 : 64);
+        }
+    }
+}
+
 struct Source {
     const char* file;
     uint8_t r, g, b;  // stand-in colour when no image can be found
@@ -122,7 +178,8 @@ void noiseLayer(int layer, uint8_t* dst) {
 
 } // namespace
 
-uint8_t blockTexture(std::string_view name) noexcept {
+namespace {
+uint16_t naturalTexture(std::string_view name) noexcept {
     if (name.rfind("minecraft:", 0) == 0) name.remove_prefix(10);
     const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
     // oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak
@@ -173,6 +230,56 @@ uint8_t blockTexture(std::string_view name) noexcept {
     if (name == "ice" || name == "frosted_ice") return Ice;
     return 0;
 }
+} // namespace
+
+uint16_t blockTexture(std::string_view name) noexcept {
+    if (name.rfind("minecraft:", 0) == 0) name.remove_prefix(10);
+    const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    // Slabs and stairs share the texture of their full block, which the table knows.
+    const bool shaped = has("_slab") || has("_stairs");
+    if (!shaped) {
+        if (const uint16_t natural = naturalTexture(name)) return natural;
+    }
+    // The colour-based look already draws these, with biome tint.
+    if (name == "grass_block" || name == "grass" || name == "sand" || name == "snow" || name == "snow_layer" ||
+        name == "stone" || name == "dirt" || name == "water" || name == "flowing_water") return 0;
+    const TableBlock* block = findBlock(name);
+    if (!block || thinShape(name) || kTableTextures[block->top].cutout) return shaped ? naturalTexture(name) : 0;
+    return static_cast<uint16_t>(kLayers + (block - kTableBlocks));
+}
+
+uint16_t decorTexture(std::string_view name) noexcept {
+    if (name.rfind("minecraft:", 0) == 0) name.remove_prefix(10);
+    const TableBlock* block = findBlock(name);
+    if (!block || thinShape(name) || !kTableTextures[block->top].cutout) return 0;
+    if (name.find("leaves") != std::string_view::npos || name.find("glass") != std::string_view::npos) return 0;
+    return static_cast<uint16_t>(kLayers + (block - kTableBlocks));
+}
+
+bool tableColour(std::string_view name, uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
+    const TableBlock* block = findBlock(name);
+    if (!block || thinShape(block->name) || kTableTextures[block->top].cutout) return false;
+    const TableTexture& t = kTableTextures[block->top];
+    r = t.r, g = t.g, b = t.b;
+    return true;
+}
+
+TableLayers tableLayers(uint16_t id) noexcept {
+    const int i = static_cast<int>(id) - kLayers;
+    if (i < 0 || i >= kTableBlockCount) return {};
+    return {static_cast<uint16_t>(kLayers + kTableBlocks[i].top), static_cast<uint16_t>(kLayers + kTableBlocks[i].side)};
+}
+
+bool flatDecor(uint16_t id) noexcept {
+    const int i = static_cast<int>(id) - kLayers;
+    if (i < 0 || i >= kTableBlockCount) return false;
+    const std::string_view name = kTableBlocks[i].name;
+    return name == "pink_petals" || name == "leaf_litter" || name == "wildflowers" || name == "waterlily" ||
+           name == "lily_pad";
+}
+
+int layerCount() noexcept { return kLayers + kTableTextureCount; }
+
 
 float tintedAverage(const std::vector<uint8_t>& layers, int layer) noexcept {
     const size_t bytes = static_cast<size_t>(kSize) * kSize * 4;
@@ -188,7 +295,7 @@ float tintedAverage(const std::vector<uint8_t>& layers, int layer) noexcept {
 std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string& textureDir,
                                  std::string& report) {
     constexpr size_t kBytes = static_cast<size_t>(kSize) * kSize * 4;
-    std::vector<uint8_t> out(kBytes * kLayers, 255);
+    std::vector<uint8_t> out(kBytes * static_cast<size_t>(layerCount()), 255);
     noiseLayer(Flat, out.data());
 
     const Index custom = indexBelow(fs::path(textureDir) / "custom");
@@ -223,6 +330,25 @@ std::vector<uint8_t> buildLayers(const std::string& worldDir, const std::string&
             }
         }
         putLayer(img, layer, target);
+    }
+    for (int i = 0; i < kTableTextureCount; ++i) {
+        const TableTexture& t = kTableTextures[i];
+        uint8_t* target = out.data() + kBytes * static_cast<size_t>(kLayers + i);
+        pack::Image img;
+        bool found = load(custom, t.file, img);
+        if (found) ++fromCustom;
+        for (size_t p = 0; !found && p < packs.size(); ++p) {
+            if ((found = load(packs[p], t.file, img))) ++fromPack;
+        }
+        if (!found && (found = load(shipped, t.file, img))) ++fromMod;
+        if (found) {
+            putTableLayer(img, t, target);
+        } else {
+            for (size_t p = 0; p < kBytes; p += 4) {
+                target[p] = t.r, target[p + 1] = t.g, target[p + 2] = t.b, target[p + 3] = 64;
+            }
+            ++made;
+        }
     }
     report = "textures: " + std::to_string(fromCustom) + " custom, " + std::to_string(fromPack) + " from packs, " +
              std::to_string(fromMod) + " from the mod, " + std::to_string(made) + " plain noise (folder " +

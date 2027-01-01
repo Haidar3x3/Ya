@@ -374,6 +374,11 @@ static ClassifiedBlock classifyBuiltin(const std::string& fullName) noexcept {
 
 ClassifiedBlock classifyBedrockBlockName(const std::string& fullName) noexcept {
     ClassifiedBlock cls = classifyBuiltin(fullName);
+    // Any other vanilla cube still shows, in its texture's colour.
+    if ((cls.flags & kDataFlagUnknownBlock) != 0 && tex::tableColour(fullName, cls.r, cls.g, cls.b)) {
+        cls.material = BlockMaterialClass::OpaqueSolid;
+        cls.flags = 0;
+    }
     if ((cls.flags & kDataFlagUnknownBlock) == 0) {
         pack::overrideBlock(fullName, cls.r, cls.g, cls.b, cls.material, cls.flags);
     }
@@ -882,6 +887,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
             // Single decode per block via probeBlockState(outName) eliminates double readHashedBlockName overhead.
             std::string name;
             ClassifiedBlock cls{};
+            uint16_t decor = 0;  // first plant or petals found above the ground
             for (int skip = 0; skip < 8 && topY >= minY; ++skip) {
                 const void* topBlock = gGetBlock(region, {wx, topY, wz});
                 name.clear();
@@ -890,6 +896,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                     continue;
                 }
                 if (name.empty() || isNonTerrainClutterName(name)) {
+                    if (const uint16_t d = tex::decorTexture(name)) decor = d;
                     --topY;
                     continue;
                 }
@@ -923,6 +930,9 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
             col.spans.clear();
 
             col.groundTex = col.leafTex = 0;
+            col.decorTex = decor;
+            if (name.find("_slab") != std::string::npos && name.find("double") == std::string::npos) cls.flags |= kDataFlagHalf;
+            if (name.find("_stairs") != std::string::npos) cls.flags |= kDataFlagStair;
 
             if (cls.material == BlockMaterialClass::Water) {
                 section->hasWater = true;
@@ -1341,9 +1351,12 @@ void refreshLoadedVanillaChunks(void* region, int pcx, int pcz, uint64_t tick) {
             if (surrounded && inRange) {
                 settled = nowTime - readySince.try_emplace(k, nowTime).first->second >= kSettle;
             } else {
-                readySince.erase(k);
+                if (!nearPlayer) readySince.erase(k);
             }
-            if (nearPlayer || settled) {
+            // Even next to the player a new chunk is empty on screen for a moment.
+            bool nearReady = false;
+            if (nearPlayer) nearReady = nowTime - readySince.try_emplace(k, nowTime).first->second >= std::chrono::milliseconds(700);
+            if (nearReady || settled) {
                 drawn.insert(k);
                 drawnGrid.mark(k.x, k.z);
             } else {
@@ -1820,7 +1833,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.18.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.19.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bedrock_lod/tree_models.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,8 @@ static constexpr uint8_t kDataFlagFoliage   = 1u << 1; // Leaf canopy block (kee
 static constexpr uint8_t kDataFlagSandCliff      = 1u << 2; // Sandstone/sand strata on cliffs
 static constexpr uint8_t kDataFlagSnowCliff      = 1u << 3; // Snow cap over slate cliff stone
 static constexpr uint8_t kDataFlagNeedsBiomeTint = 1u << 4; // Captured grass/foliage/water awaiting biome colormap tint
+static constexpr uint8_t kDataFlagHalf           = 1u << 6; // Bottom slab: top half a block lower
+static constexpr uint8_t kDataFlagStair          = 1u << 7; // Stairs: half a block plus a step
 static constexpr uint8_t kDataFlagUnknownBlock   = 1u << 5; // Unrecognized block fallback (avoid emitting giant grey slabs)
 
 /// 64-bit packed columnar data span inspired by Distant Horizons FullDataPoint.
@@ -90,8 +93,9 @@ struct FullDataPoint {
 /// One vertical column of non-empty spans stored top-down (highest Y first).
 struct DataColumn {
     std::vector<FullDataPoint> spans;
-    uint8_t groundTex{0};  // texture layer of the top solid block, 0 = pick by colour
-    uint8_t leafTex{0};    // texture layer of the canopy
+    uint16_t groundTex{0};  // texture id of the top solid block, 0 = pick by colour
+    uint16_t leafTex{0};    // texture id of the canopy
+    uint16_t decorTex{0};   // plant or petals standing on the column
 
     int topOpaqueY() const noexcept;
     int topWaterY() const noexcept;
@@ -109,6 +113,7 @@ struct LodSectionData {
     int32_t    minY{kMaxWorldY};
     int32_t    maxY{kMinWorldY};
     std::array<DataColumn, kSectionCells * kSectionCells> columns{};
+    std::vector<trees::Instance> trees;  // generated terrain only; captured trees are in the columns
 
     static constexpr int colIndex(int x, int z) noexcept { return x * kSectionCells + z; }
 

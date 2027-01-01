@@ -289,7 +289,11 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
             for (auto it = subs.rbegin(); it != subs.rend() && groundY < kMinWorldY; ++it) {
                 for (int y = 15; y >= 0; --y) {
                     const std::string& name = it->second.palette[it->second.blocks[x * 256 + z * 16 + y]];
-                    if (isAirName(name) || isNonTerrainClutterName(name)) continue;
+                    if (isAirName(name)) continue;
+                    if (isNonTerrainClutterName(name)) {
+                        if (const uint16_t d = tex::decorTexture(name); d && groundY < kMinWorldY) col.decorTex = d;
+                        continue;
+                    }
                     const auto cls = classifyBedrockBlockName(name);
                     if (cls.material == BlockMaterialClass::Air ||
                         (cls.flags & kDataFlagUnknownBlock) != 0) continue;
@@ -302,6 +306,8 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
                     } else {
                         ground = cls;
                         col.groundTex = tex::blockTexture(name);
+                        if (name.find("_slab") != std::string::npos && name.find("double") == std::string::npos) ground.flags |= kDataFlagHalf;
+                        if (name.find("_stairs") != std::string::npos) ground.flags |= kDataFlagStair;
                         groundY = wy;
                         break;
                     }

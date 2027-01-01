@@ -1,3 +1,4 @@
+#include "bedrock_lod/tex_layers.hpp"
 #include "bedrock_lod/terrain_simplifier.hpp"
 
 #include <algorithm>
@@ -85,8 +86,8 @@ inline PackedLodVertex makeVert(
         flags,
         light,
         ao,
-        static_cast<uint8_t>(look),
-        static_cast<uint16_t>(level),
+        static_cast<uint8_t>(level),
+        static_cast<uint16_t>(look),
         topR, topG, topB, 0
     };
 }
@@ -244,6 +245,9 @@ void buildLayer(
                                 cell.ao[static_cast<size_t>(corner)], level, cell.look, cell.r, cell.g, cell.b);
             };
             emitQuad(verts, indices, top(x0, z0, 0), top(x0, z1, 1), top(x1, z1, 2), top(x1, z0, 3));
+            if (cell.flags & (kDataFlagHalf | kDataFlagStair)) {
+                for (size_t v = verts.size() - 4; v < verts.size(); ++v) verts[v].half |= 2;
+            }
 
             if (foliageMode && level == LodLevel::Lod0 && cell.minY > kMinWorldY) {
                 // Shaded tree crown underside at LOD0 only so distant hills avoid floating dark slabs.
@@ -354,9 +358,10 @@ void buildLayer(
         uint8_t light{0xF0};
         uint8_t tr{0}, tg{0}, tb{0};
         BlockLook look{BlockLook::Plain};
+        bool half{false};
 
         bool sameAs(const SideFaceSample& o) const noexcept {
-            return valid && o.valid
+            return valid && o.valid && half == o.half
                 && isSkirt == o.isSkirt
                 && yTop == o.yTop && yBot == o.yBot
                 && r == o.r && g == o.g && b == o.b && a == o.a
@@ -396,6 +401,12 @@ void buildLayer(
         const int nY = neighborSurfaceY(grid, neighbors, nx, nz, isWater, hasN, step);
         const int yTop = cell.maxY;
         int yBot = nY;
+        // A half block next door leaves half a block of this side showing.
+        if (nx >= 0 && nx < kSectionCells && nz >= 0 && nz < kSectionCells &&
+            (grid[nx * kSectionCells + nz].flags & (kDataFlagHalf | kDataFlagStair)) &&
+            !(cell.flags & (kDataFlagHalf | kDataFlagStair))) {
+            yBot -= 1;
+        }
         bool isSkirt = false;
         bool seamOverlap = false;  // coloured like a skirt, so no grey seam lines
         if (isBorder && !hasN && opts.enableSkirts && !isWater) {
@@ -420,6 +431,7 @@ void buildLayer(
         s.r = sr; s.g = sg; s.b = sb; s.a = cell.a;
         s.light = cell.light;
         s.look = cell.look; s.tr = cell.r; s.tg = cell.g; s.tb = cell.b;
+        s.half = (cell.flags & (kDataFlagHalf | kDataFlagStair)) != 0;
         return s;
     };
 
@@ -458,6 +470,7 @@ void buildLayer(
                         makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x0, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::North, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
+                    if (cur.half) { verts[verts.size() - 4].half |= 2; verts[verts.size() - 1].half |= 2; }
                 } else {
                     emitQuad(
                         verts, indices,
@@ -465,6 +478,7 @@ void buildLayer(
                         makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x1, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::South, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
+                    if (cur.half) { verts[verts.size() - 4].half |= 2; verts[verts.size() - 1].half |= 2; }
                 }
                 outMin.y = std::min(outMin.y, static_cast<float>(cur.yBot));
                 x += run;
@@ -508,6 +522,7 @@ void buildLayer(
                         makeVert(x0, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x0, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x0, cur.yTop, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::West, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
+                    if (cur.half) { verts[verts.size() - 4].half |= 2; verts[verts.size() - 1].half |= 2; }
                 } else {
                     emitQuad(
                         verts, indices,
@@ -515,6 +530,7 @@ void buildLayer(
                         makeVert(x1, cur.yBot, z1, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x1, cur.yBot, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, static_cast<uint8_t>(cur.isSkirt ? 255 : 180), level, cur.look, cur.tr, cur.tg, cur.tb),
                         makeVert(x1, cur.yTop, z0, cur.r, cur.g, cur.b, cur.a, FaceDir::East, isWater, cur.isSkirt, cur.light, 255, level, cur.look, cur.tr, cur.tg, cur.tb));
+                    if (cur.half) { verts[verts.size() - 4].half |= 2; verts[verts.size() - 1].half |= 2; }
                 }
                 outMin.y = std::min(outMin.y, static_cast<float>(cur.yBot));
                 z += run;
@@ -555,6 +571,112 @@ float fbm(float x, float z, uint32_t seed) noexcept {
         amp *= 0.5f;
     }
     return val;
+}
+
+} // namespace
+
+namespace {
+
+// One face of a box given in blocks; corners are ordered the way buildLayer orders each direction.
+void emitFace(LodSectionMesh& mesh, int face, float x0, float y0, float z0, float x1, float y1, float z1,
+              uint8_t r, uint8_t g, uint8_t b, uint8_t light, uint8_t lowAo, LodLevel level, BlockLook look) {
+    auto vert = [&](float x, float y, float z, uint8_t ao) {
+        // Positions are whole numbers plus an optional "half a block back" bit per axis.
+        const int ix = static_cast<int>(std::ceil(x)), iy = static_cast<int>(std::ceil(y)),
+                  iz = static_cast<int>(std::ceil(z));
+        PackedLodVertex v = makeVert(ix, iy, iz, r, g, b, 255, static_cast<FaceDir>(face), false, false, light, ao,
+                                     level, look, r, g, b);
+        v.flagsAndNormal |= kVertFeatureBit;
+        v.half = static_cast<uint8_t>((ix > x ? 1 : 0) | (iy > y ? 2 : 0) | (iz > z ? 4 : 0));
+        mesh.localMin.x = std::min(mesh.localMin.x, x), mesh.localMax.x = std::max(mesh.localMax.x, x);
+        mesh.localMin.y = std::min(mesh.localMin.y, y), mesh.localMax.y = std::max(mesh.localMax.y, y);
+        mesh.localMin.z = std::min(mesh.localMin.z, z), mesh.localMax.z = std::max(mesh.localMax.z, z);
+        return v;
+    };
+    auto quad = [&](const PackedLodVertex& a, const PackedLodVertex& b2, const PackedLodVertex& c,
+                    const PackedLodVertex& d) { emitQuad(mesh.opaqueVertices, mesh.opaqueIndices, a, b2, c, d); };
+    switch (face) {
+        case 0: quad(vert(x0, y0, z0, 255), vert(x1, y0, z0, 255), vert(x1, y0, z1, 255), vert(x0, y0, z1, 255)); break;
+        case 1: quad(vert(x0, y1, z0, 255), vert(x0, y1, z1, 255), vert(x1, y1, z1, 255), vert(x1, y1, z0, 255)); break;
+        case 2: quad(vert(x1, y1, z0, 255), vert(x1, y0, z0, lowAo), vert(x0, y0, z0, lowAo), vert(x0, y1, z0, 255)); break;
+        case 3: quad(vert(x0, y1, z1, 255), vert(x0, y0, z1, lowAo), vert(x1, y0, z1, lowAo), vert(x1, y1, z1, 255)); break;
+        case 4: quad(vert(x0, y1, z0, 255), vert(x0, y0, z0, lowAo), vert(x0, y0, z1, lowAo), vert(x0, y1, z1, 255)); break;
+        case 5: quad(vert(x1, y1, z1, 255), vert(x1, y0, z1, lowAo), vert(x1, y0, z0, lowAo), vert(x1, y1, z0, 255)); break;
+        case 6:  // a standing plane from (x0, z0) to (x1, z1)
+            quad(vert(x0, y1, z0, 255), vert(x0, y0, z0, 255), vert(x1, y0, z1, 255), vert(x1, y1, z1, 255)); break;
+        default:  // 7: flat on the ground
+            quad(vert(x0, y1, z0, 255), vert(x0, y1, z1, 255), vert(x1, y1, z1, 255), vert(x1, y1, z0, 255)); break;
+    }
+}
+
+void emitTrees(LodSectionMesh& mesh, const LodSectionData& self) {
+    static constexpr tex::Layer kLeaf[] = {tex::Leaves, tex::LeavesBirch, tex::LeavesSpruce, tex::LeavesJungle,
+                                           tex::LeavesAcacia, tex::LeavesDarkOak, tex::LeavesCherry,
+                                           tex::LeavesPaleOak, tex::LeavesMangrove, tex::Leaves, tex::Leaves};
+    static constexpr tex::Layer kLog[] = {tex::LogOak, tex::LogBirch, tex::LogSpruce, tex::LogJungle,
+                                          tex::LogAcacia, tex::LogDarkOak, tex::LogCherry, tex::LogPaleOak,
+                                          tex::LogMangrove, tex::LogOak, tex::LogOak};
+    const LodLevel level = self.pos.level;
+    const int detail = std::min(static_cast<int>(level), 2);
+    const auto vine = tex::decorTexture("vine");
+    for (const auto& t : self.trees) {
+        const auto s = static_cast<size_t>(t.species);
+        for (const auto& q : trees::quads(t.species, t.height, t.variant, detail)) {
+            const bool log = q.part == trees::Part::Log;
+            const uint16_t id = q.part == trees::Part::Vine ? vine : static_cast<uint16_t>(log ? kLog[s] : kLeaf[s]);
+            emitFace(mesh, q.face, static_cast<float>(t.x + q.x0), static_cast<float>(t.y + q.y0),
+                     static_cast<float>(t.z + q.z0), static_cast<float>(t.x + q.x1), static_cast<float>(t.y + q.y1),
+                     static_cast<float>(t.z + q.z1), log ? 104 : t.r, log ? 80 : t.g, log ? 52 : t.b, 0xF0,
+                     log ? 255 : 205, level, static_cast<BlockLook>(kTypedLook + id));
+        }
+    }
+}
+
+// Plants and petals on the ground, and the raised half of stairs. Nearest detail only.
+void emitDetails(LodSectionMesh& mesh, const LodSectionData& self) {
+    if (self.pos.level != LodLevel::Lod0) return;
+    for (int x = 0; x < kSectionCells; ++x) {
+        for (int z = 0; z < kSectionCells; ++z) {
+            const DataColumn& col = self.at(x, z);
+            const auto* s = col.topOpaque();
+            if (!s) continue;
+            const auto light = static_cast<uint8_t>((s->skyLight() << 4) | (s->blockLight() & 0x0Fu));
+            const float fx = static_cast<float>(x), fz = static_cast<float>(z);
+            float y = static_cast<float>(s->maxY()) - ((s->flags() & kDataFlagHalf) ? 0.5f : 0.0f);
+            if (s->flags() & kDataFlagStair) {
+                // The step faces the higher side, which is how roofs and terraces are built.
+                auto height = [&](int nx, int nz) {
+                    if (nx < 0 || nz < 0 || nx >= kSectionCells || nz >= kSectionCells) return 0;
+                    const auto* n = self.at(nx, nz).topOpaque();
+                    return n ? n->maxY() : 0;
+                };
+                const int east = height(x + 1, z), west = height(x - 1, z), south = height(x, z + 1), north = height(x, z - 1);
+                const int best = std::max({east, west, south, north});
+                float x0 = fx, x1 = fx + 1, z0 = fz, z1 = fz + 1;
+                if (best == east) x0 += 0.5f;
+                else if (best == west) x1 -= 0.5f;
+                else if (best == south) z0 += 0.5f;
+                else z1 -= 0.5f;
+                const auto look = col.groundTex ? static_cast<BlockLook>(kTypedLook + col.groundTex)
+                                                : lookFor(s->r(), s->g(), s->b(), s->flags());
+                for (int face = 1; face < 6; ++face) {
+                    emitFace(mesh, face, x0, y - 0.0f, z0, x1, y + 0.5f, z1, s->r(), s->g(), s->b(), light, 220,
+                             self.pos.level, look);
+                }
+                continue;
+            }
+            if (!col.decorTex) continue;
+            if (const auto* w = col.topWater(); w && w->maxY() > s->maxY()) y = static_cast<float>(w->maxY());
+            uint8_t r = s->r(), g = s->g(), b = s->b();
+            const auto look = static_cast<BlockLook>(kTypedLook + col.decorTex);
+            if (tex::flatDecor(col.decorTex)) {
+                emitFace(mesh, 7, fx, y, fz, fx + 1, y, fz + 1, r, g, b, light, 255, self.pos.level, look);
+            } else {
+                emitFace(mesh, 6, fx, y, fz, fx + 1, y + 1, fz + 1, r, g, b, light, 255, self.pos.level, look);
+                emitFace(mesh, 6, fx, y, fz + 1, fx + 1, y + 1, fz, r, g, b, light, 255, self.pos.level, look);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -734,6 +856,9 @@ LodSectionMesh TerrainSimplifier::buildMesh(
         buildLayer(waterGrid, nullptr, neighbors, self.pos.level, true, false, opts,
                    mesh.waterVertices, mesh.waterIndices, mesh.localMin, mesh.localMax);
     }
+
+    emitTrees(mesh, self);
+    emitDetails(mesh, self);
 
     if (mesh.empty()) {
         mesh.localMin = {0, 0, 0};

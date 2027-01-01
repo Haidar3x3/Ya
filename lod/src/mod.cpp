@@ -280,7 +280,7 @@ bool BedrockLodMod::load() {
     }
 
     // Cached far terrain from before 2.12.0 has the old colours baked in.
-    const std::string terrainStamp = mDataDir + "/terrain_v4.stamp";
+    const std::string terrainStamp = mDataDir + "/terrain_v5.stamp";
     if (!std::filesystem::exists(terrainStamp, ec)) {
         std::filesystem::remove_all(mDataDir + "/lod_cache", ec);
         std::filesystem::create_directories(mDataDir, ec);
@@ -355,7 +355,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.18.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.19.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -756,7 +756,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.18.0 (MC 1.26.71.1) Sliders for where each detail level ends.")
+        .description("v2.19.0 (MC 1.26.71.1) All block textures, new trees, slabs, stairs, plants, fewer holes and seams.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -1184,6 +1184,10 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     }
 
     const bool hasGrid = BedrockHooks::copyLoadedChunkGrid(mLoadedGrid);
+    if (hasGrid) {
+        // Flying high: chunks out of the game's straight-line reach keep their LOD.
+        mRenderer->keepLodOutOfGameView(mLoadedGrid, ctx.view.cameraPos, ctx.view.vanillaRenderDistance);
+    }
     RuntimeStats stats{};
     // The LOD is built from Overworld terrain, so draw nothing in the End or the Nether.
     if (mCurrentDimensionId != 0 || BedrockHooks::currentDimensionId() != 0) return;
@@ -1223,7 +1227,11 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
 #if defined(__ANDROID__)
     if (textures) {
         static RebuildGate gate;
-        const bool changed = !pending.empty() || !textured::canReuse();
+        static uint64_t lastMask = 0;
+        uint64_t mask = 1469598103934665603ULL;
+        if (hasGrid) for (const auto cell : mLoadedGrid.cells) mask = (mask ^ static_cast<uint64_t>(cell)) * 1099511628211ULL;
+        const bool changed = !pending.empty() || !textured::canReuse() || mask != lastMask;
+        lastMask = mask;
         rebuild = gate.needed(now, view.cameraPos.x, view.cameraPos.y, view.cameraPos.z, view.cameraForward.x,
                               view.cameraForward.z, view.cameraPitchDeg, changed);
         view.tanHalfFovX *= RebuildGate::kFovPad;

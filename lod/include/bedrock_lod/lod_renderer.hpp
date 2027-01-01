@@ -71,6 +71,7 @@ struct RenderViewParams {
 struct TessQuad {
     std::array<Vec3f, 4> pos{}; // Section-local coordinates
     Vec3f center{};             // Section-local quad centroid
+    bool feature{false};        // tree, plant or step
     float minX{0.0f}, maxX{0.0f};
     float minZ{0.0f}, maxZ{0.0f};
     float r{1.0f}, g{1.0f}, b{1.0f}, a{1.0f};
@@ -121,6 +122,9 @@ public:
 
     /// Removes any uploaded/cached sections farther than maxRadiusBlocks from cameraPos.
     void pruneFarSections(const Vec3d& cameraPos, float maxRadiusBlocks);
+
+    /// Unhides the LOD of chunks the game cannot be drawing from where the camera is.
+    void keepLodOutOfGameView(LoadedChunkGrid& grid, const Vec3d& camera, float viewBlocks) const;
 
     /// Removes all cached/GPU section buffers.
     void clearSections();
@@ -179,6 +183,7 @@ private:
         GpuBufferPair         water{};
         std::vector<TessQuad> opaqueQuads;
         std::vector<TessQuad> waterQuads;
+        std::vector<int16_t>  ground;  // LOD0 only: lowest top face per block, for stitching
     };
 
     struct QuadDrawItem {

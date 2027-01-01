@@ -1,4 +1,6 @@
 #include "bedrock_lod/lod_renderer.hpp"
+#include "bedrock_lod/view_cull.hpp"
+#include <limits>
 #include "bedrock_lod/platform_android.hpp"
 
 #include <algorithm>
@@ -328,6 +330,7 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             if (faceDir == 0)      shade = 0.50f;
             else if (faceDir == 1) shade = 1.00f;
             else if (faceDir == 2 || faceDir == 3) shade = 0.80f;
+            else if (faceDir >= 6) shade = 1.00f;  // plants and petals
             else                   shade = 0.64f;
 
             const float skyL   = static_cast<float>((v0.light >> 4) & 0x0Fu) / 15.0f;
@@ -340,10 +343,17 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             const float mul = shade * lightCurve * skirtDim;
 
             TessQuad q;
-            q.pos[0] = {static_cast<float>(v0.x), static_cast<float>(v0.y), static_cast<float>(v0.z)};
-            q.pos[1] = {static_cast<float>(v1.x), static_cast<float>(v1.y), static_cast<float>(v1.z)};
-            q.pos[2] = {static_cast<float>(v2.x), static_cast<float>(v2.y), static_cast<float>(v2.z)};
-            q.pos[3] = {static_cast<float>(v3.x), static_cast<float>(v3.y), static_cast<float>(v3.z)};
+            auto at = [](const PackedLodVertex& v) {
+                return Vec3f{static_cast<float>(v.x) - ((v.half & 1) ? 0.5f : 0.0f),
+                             static_cast<float>(v.y) - ((v.half & 2) ? 0.5f : 0.0f),
+                             static_cast<float>(v.z) - ((v.half & 4) ? 0.5f : 0.0f)};
+            };
+            q.pos[0] = at(v0);
+            q.pos[1] = at(v1);
+            q.pos[2] = at(v2);
+            q.pos[3] = at(v3);
+            q.feature = (v0.flagsAndNormal & kVertFeatureBit) != 0;
+            if (faceDir == 7) for (auto& p : q.pos) p.y += 0.03f;  // just above the ground
 
             // Lower water top faces by Minecraft's true 1/8-block inset so shorelines never Z-fight.
             if (isWater && faceDir == 1 && waterDrop > 0.0f) {
@@ -483,6 +493,21 @@ void LodRenderer::evictOverlappingSections(const SectionPos& pos) {
     }
 }
 
+void LodRenderer::keepLodOutOfGameView(LoadedChunkGrid& grid, const Vec3d& camera, float viewBlocks) const {
+    constexpr int kR = LoadedChunkGrid::kRadius, kD = LoadedChunkGrid::kDim;
+    for (int i = 0; i < kD * kD; ++i) {
+        auto& cell = grid.cells[static_cast<size_t>(i)];
+        if (!(cell & LoadedChunkGrid::kCellVerified)) continue;
+        const int cx = grid.centerChunkX + i / kD - kR, cz = grid.centerChunkZ + i % kD - kR;
+        const auto it = mGpuSections.find({LodLevel::Lod0, cx, cz});
+        const float ground = it != mGpuSections.end() ? it->second.localMax.y : 80.0f;
+        if (!chunkWithinGameView(static_cast<float>(cx * 16 + 8 - camera.x), static_cast<float>(cz * 16 + 8 - camera.z),
+                                 static_cast<float>(camera.y) - ground, viewBlocks + 16.0f)) {
+            cell = static_cast<uint8_t>(cell & ~LoadedChunkGrid::kCellVerified);
+        }
+    }
+}
+
 size_t LodRenderer::cacheMeshesForTessellator(
     std::vector<std::shared_ptr<LodSectionMesh>>& meshes, size_t maxUploads,
     float skirtInsetBlocks, float waterLevelInset)
@@ -508,6 +533,17 @@ size_t LodRenderer::cacheMeshesForTessellator(
         const int baseWZ = mesh->pos.worldMinZ();
         sec.opaqueQuads = buildTessQuads(mesh->opaqueVertices, mesh->opaqueIndices, false, 1.0f, skirtInsetBlocks, waterLevelInset, baseWX, baseWZ);
         sec.waterQuads  = buildTessQuads(mesh->waterVertices,  mesh->waterIndices,  true,  1.0f, skirtInsetBlocks, waterLevelInset, baseWX, baseWZ);
+        sec.ground.clear();
+        if (mesh->pos.level == LodLevel::Lod0) {
+            sec.ground.assign(256, std::numeric_limits<int16_t>::max());
+            for (const auto& q : sec.opaqueQuads) {
+                if (q.faceDir != 1 || q.feature) continue;
+                const auto y = static_cast<int16_t>(std::floor(q.pos[0].y));
+                for (int x = std::max(0, static_cast<int>(q.minX)); x < std::min(16, static_cast<int>(q.maxX + 0.5f)); ++x)
+                    for (int z = std::max(0, static_cast<int>(q.minZ)); z < std::min(16, static_cast<int>(q.maxZ + 0.5f)); ++z)
+                        sec.ground[static_cast<size_t>(x * 16 + z)] = std::min(sec.ground[static_cast<size_t>(x * 16 + z)], y);
+            }
+        }
         evictOverlappingSections(mesh->pos);
         mSectionsDirty = true;
     }
@@ -647,11 +683,6 @@ void LodRenderer::renderViaTessellator(
     const float fogEnd    = config.enableFogHandover ? view.fogEnd   : 2e6f;
     const float fogStart2 = (fogStart < 1e5f) ? (fogStart * fogStart) : 1e12f;
 
-    // Wide horizontal FOV frustum cone culling (~110-degree half-angle + section radius)
-    // so tablets, ultrawides, and quick camera turns never drop visible side chunks.
-    const bool cullFov = view.hasCameraForward && (std::fabs(view.cameraHorizWeight) > 0.35f);
-    constexpr float kFovCosMargin = 0.15f;  // ~80 degrees either side
-
     uint64_t culled = 0;
 
     for (const auto& [pos, sec] : mGpuSections) {
@@ -685,38 +716,10 @@ void LodRenderer::renderViaTessellator(
         const float dist = std::sqrt(d2);
         const float halfDiag = span * 0.72f;
 
-        // Cull what the camera cannot see, using the game's field of view when it is known.
-        if (view.hasCameraForward && view.tanHalfFovX > 0.0f) {
-            const float pitch = view.cameraPitchDeg * (3.14159265f / 180.0f);
-            const float cp = std::cos(pitch), sp = std::sin(pitch);
-            const float fx = view.cameraForward.x, fz = view.cameraForward.z;
-            const float y0 = -64.0f - static_cast<float>(view.cameraPos.y);
-            const float y1 = 320.0f - static_cast<float>(view.cameraPos.y);
-            int behind = 0, left = 0, right = 0, above = 0, below = 0;
-            for (int k = 0; k < 8; ++k) {
-                const float x = relOrigin.x + ((k & 1) ? span : 0.0f);
-                const float y = (k & 2) ? y1 : y0;
-                const float z = relOrigin.z + ((k & 4) ? span : 0.0f);
-                const float flat = x * fx + z * fz;
-                const float depth = flat * cp - y * sp;
-                const float side = x * -fz + z * fx;
-                const float up = flat * sp + y * cp;
-                behind += depth < 0.0f;
-                left += side < -depth * view.tanHalfFovX;
-                right += side > depth * view.tanHalfFovX;
-                above += up > depth * view.tanHalfFovY;
-                below += up < -depth * view.tanHalfFovY;
-            }
-            if (behind == 8 || left == 8 || right == 8 || above == 8 || below == 8) {
-                ++culled;
-                continue;
-            }
-        } else if (cullFov && dist > span * 1.4f) {
-            const float dotFwd = cx * view.cameraForward.x + cz * view.cameraForward.z;
-            if (dotFwd < dist * kFovCosMargin - halfDiag) {
-                ++culled;
-                continue;
-            }
+        if (view.hasCameraForward && sectionBehindCamera(cx, cz, span, view.cameraForward.x, view.cameraForward.z,
+                                                         view.cameraPitchDeg, view.tanHalfFovX)) {
+            ++culled;
+            continue;
         }
 
         if (!fillBlank && !hasAnyMask && dist + halfDiag < nearClip) {
@@ -1102,6 +1105,7 @@ void LodRenderer::renderViaTessellator(
                 if (emittedPassQuads >= passQuadBudget) break;
                 const auto& item = queue[qi];
                 const TessQuad& q = *item.quad;
+                if (q.faceDir >= 6 && fns.quadInfo == nullptr) continue;  // see-through needs textures
                 // Fast-skip fog math for ~80% of quads strictly inside fogStart (item.dist == 0).
                 const float fogT = (item.dist > 0.0f)
                     ? std::clamp(computeFogFactor(item.dist, fogStart, fogEnd), 0.0f, 1.0f)
@@ -1191,30 +1195,48 @@ void LodRenderer::renderViaTessellator(
 
             // Stitch to real terrain: wherever a LOD top ends against a chunk the game is drawing,
             // hang a short wall from that edge so a height mismatch cannot show the void.
-            if (!isWater && useGrid && q.faceDir == 1) {
+            if (!isWater && useGrid && q.faceDir == 1 && !q.feature) {
                 const int bx = item.sec->pos.worldMinX();
                 const int bz = item.sec->pos.worldMinZ();
                 const float x0 = item.hasOverrideBounds ? item.ovMinX : q.minX;
                 const float x1 = item.hasOverrideBounds ? item.ovMaxX : q.maxX;
                 const float z0 = item.hasOverrideBounds ? item.ovMinZ : q.minZ;
                 const float z1 = item.hasOverrideBounds ? item.ovMaxZ : q.maxZ;
-                constexpr float kDrop = 12.0f;
-                auto wall = [&](float ax, float az, float cx2, float cz2) {
+                auto wall = [&](float ax, float az, float cx2, float cz2, float high, float low) {
                     ensureOpen();
                     if (textured) {
-                        sendLook(2, topLy, kDrop, 0.8f);
+                        sendLook(2, high, high - low, 0.8f);
                         fns.color(tessellator, 1.0f, 1.0f, 1.0f, ca);
                     } else {
                         fns.color(tessellator, cr * 0.8f, cg * 0.8f, cb * 0.8f, ca);
                     }
                     // Both windings, so it is visible whichever way the material culls.
-                    emitVert(ax, topLy, az);   emitVert(ax, topLy - kDrop, az);
-                    emitVert(cx2, topLy - kDrop, cz2); emitVert(cx2, topLy, cz2);
-                    emitVert(cx2, topLy, cz2); emitVert(cx2, topLy - kDrop, cz2);
-                    emitVert(ax, topLy - kDrop, az);   emitVert(ax, topLy, az);
+                    emitVert(ax, high, az);   emitVert(ax, low, az);
+                    emitVert(cx2, low, cz2);  emitVert(cx2, high, cz2);
+                    emitVert(cx2, high, cz2); emitVert(cx2, low, cz2);
+                    emitVert(ax, low, az);    emitVert(ax, high, az);
                     batchQuads += 2;
                     opaqueTris += 4;
                     if (batchQuads + 2 >= kMaxQuadsPerBatch) flushBatch();
+                };
+                // The wall spans both heights: down to lower real ground, up to higher real ground.
+                auto stitch = [&](bool alongZ, float fixed, float a, float b, int wx, int wz) {
+                    float high = topLy, low = topLy - 4.0f;
+                    const auto it = mGpuSections.find({LodLevel::Lod0, wx >> 4, wz >> 4});
+                    bool known = false;
+                    if (it != mGpuSections.end() && !it->second.ground.empty()) {
+                        for (int k = 0; k < static_cast<int>(b - a); ++k) {
+                            const int lx = (alongZ ? wx : wx + k) & 15, lz = (alongZ ? wz + k : wz) & 15;
+                            const int16_t y = it->second.ground[static_cast<size_t>(lx * 16 + lz)];
+                            if (y == std::numeric_limits<int16_t>::max()) continue;
+                            known = true;
+                            high = std::max(high, std::min(static_cast<float>(y), topLy + 48.0f));
+                            low = std::min(low, std::max(static_cast<float>(y) - 2.0f, topLy - 48.0f));
+                        }
+                    }
+                    if (!known) low = topLy - 12.0f;
+                    if (alongZ) wall(fixed, a, fixed, b, high, low);
+                    else        wall(a, fixed, b, fixed, high, low);
                 };
                 // Walk an edge in chunk-sized pieces; 'fixed' is the edge, 'out' the block beyond it.
                 auto edge = [&](bool alongZ, float fixed, float out, float from, float to) {
@@ -1223,10 +1245,7 @@ void LodRenderer::renderViaTessellator(
                         const float b = std::min(to, (std::floor(a / 16.0f) + 1.0f) * 16.0f);
                         const int wx = (alongZ ? bx + static_cast<int>(std::floor(fixed + out)) : bx + static_cast<int>(std::floor(a + 0.1f)));
                         const int wz = (alongZ ? bz + static_cast<int>(std::floor(a + 0.1f)) : bz + static_cast<int>(std::floor(fixed + out)));
-                        if (loadedGrid->contains(wx >> 4, wz >> 4)) {
-                            if (alongZ) wall(fixed, a, fixed, b);
-                            else        wall(a, fixed, b, fixed);
-                        }
+                        if (loadedGrid->contains(wx >> 4, wz >> 4)) stitch(alongZ, fixed, a, b, wx, wz);
                         a = b;
                     }
                 };

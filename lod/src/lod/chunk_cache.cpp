@@ -91,8 +91,9 @@ std::vector<uint8_t> encodeSection(const LodSectionData& section) {
         } else {
             appendU8(buf, 0x01u); // Non-empty column marker
             appendU16(buf, count);
-            appendU8(buf, section.columns[idx].groundTex);
-            appendU8(buf, section.columns[idx].leafTex);
+            appendU16(buf, section.columns[idx].groundTex);
+            appendU16(buf, section.columns[idx].leafTex);
+            appendU16(buf, section.columns[idx].decorTex);
             for (uint16_t s = 0; s < count; ++s) {
                 appendU64(buf, section.columns[idx].spans[s].packed);
             }
@@ -145,8 +146,9 @@ bool decodeSection(const uint8_t* bytes, size_t size, LodSectionData& outSection
         } else if (tag == 0x01u) {
             uint16_t count = 0;
             if (!readU16(bytes, size, off, count) || count > 4096u) return false;
-            if (!readU8(bytes, size, off, decoded.columns[colIdx].groundTex) ||
-                !readU8(bytes, size, off, decoded.columns[colIdx].leafTex)) return false;
+            if (!readU16(bytes, size, off, decoded.columns[colIdx].groundTex) ||
+                !readU16(bytes, size, off, decoded.columns[colIdx].leafTex) ||
+                !readU16(bytes, size, off, decoded.columns[colIdx].decorTex)) return false;
             auto& spans = decoded.columns[colIdx].spans;
             spans.reserve(count);
             for (uint16_t s = 0; s < count; ++s) {

@@ -14,6 +14,7 @@
 #include "bedrock_lod/lod_manager.hpp"
 #include "bedrock_lod/seed_probe.hpp"
 #include "bedrock_lod/rebuild_gate.hpp"
+#include "bedrock_lod/view_cull.hpp"
 #include "bedrock_lod/terrain_density.hpp"
 #include "bedrock_lod/bedrock_hooks.hpp"
 #include "bedrock_lod/chunk_cache.hpp"
@@ -127,7 +128,7 @@ void testRebuildGate() {
     const bool turned = g.needed(70.0, 2.0, 80, 0, 1, 0, 0, false);
     const bool looked = g.needed(80.0, 2.0, 80, 0, 1, 0, 20, false);
     const bool changed = g.needed(90.0, 2.0, 80, 0, 1, 0, 20, true);
-    const bool aged = g.needed(400.0, 2.0, 80, 0, 1, 0, 20, false);
+    const bool aged = g.needed(2000.0, 2.0, 80, 0, 1, 0, 20, false);
     check(first && !still && moved && turned && looked && changed && aged,
           "Textured LOD is rebuilt only when the view or the data changes");
 }
@@ -2999,22 +3000,47 @@ void testBlockTexturesAndTrees() {
           "the cache keeps each column's textures");
 
     const WorldGenLod gen(12345, 1);
-    int trunks = 0, crowns = 0, floating = 0;
-    size_t quads = 0;
-    for (int sx = -24; sx < 24; sx += 2) {
-        for (int sz = -24; sz < 24; sz += 2) {
-            const auto section = gen.generateSection({LodLevel::Lod0, sx, sz}, 1, false);
-            quads += TerrainSimplifier::buildMesh(section, {}, {}).opaqueTriangleCount() / 2;
-            for (const auto& c : section.columns) {
-                if (!c.leafTex) continue;
-                ++crowns;
-                if (c.groundTex >= tex::LogOak && c.groundTex <= tex::LogPaleOak) ++trunks;
-                if (c.topOpaque() && c.spans.front().maxY() <= c.topOpaque()->maxY()) ++floating;
+    size_t trees[4]{}, quads = 0, triangles3 = 0;
+    for (int level = 0; level < 4; ++level) {
+        for (int sx = -24; sx < 24; sx += 2) {
+            for (int sz = -24; sz < 24; sz += 2) {
+                const auto section = gen.generateSection({static_cast<LodLevel>(level), sx >> level, sz >> level}, 1, false);
+                trees[level] += section.trees.size();
+                if (level == 0) quads += TerrainSimplifier::buildMesh(section, {}, {}).opaqueTriangleCount() / 2;
             }
         }
     }
-    std::cout << "  crown columns " << crowns << ", trunks " << trunks << ", quads " << quads << "\n";
-    check(trunks > 0 && crowns > trunks * 4 && floating == 0, "trees have a trunk under a wider crown");
+    (void)triangles3;
+    std::cout << "  trees per level " << trees[0] << " " << trees[1] << " " << trees[2] << " " << trees[3]
+              << ", LOD0 quads " << quads << "\n";
+    check(trees[0] > 0 && trees[1] > 0 && trees[2] > 0 && trees[3] == 0,
+          "trees stay past full detail and stop at the fourth level");
+    const size_t full = trees::quads(trees::Species::Oak, 5, 0, 0).size();
+    const size_t mid = trees::quads(trees::Species::Oak, 5, 0, 1).size();
+    const size_t low = trees::quads(trees::Species::Oak, 5, 0, 2).size();
+    check(full > mid && mid > low && low <= 10, "farther trees use fewer faces");
+
+    check(tex::blockTexture("minecraft:white_wool") >= tex::kLayers && tex::blockTexture("minecraft:oak_stairs") >= tex::kLayers &&
+              tex::blockTexture("minecraft:torch") == 0 && tex::decorTexture("minecraft:pink_petals") != 0 &&
+              tex::decorTexture("minecraft:vine") != 0 && tex::decorTexture("minecraft:white_wool") == 0 &&
+              tex::flatDecor(tex::decorTexture("minecraft:pink_petals")),
+          "every vanilla block has its texture; plants are decorations");
+
+    auto slab = std::make_unique<LodSectionData>();
+    slab->pos = {LodLevel::Lod0, 0, 0};
+    for (auto& c : slab->columns)
+        c.spans.push_back(FullDataPoint::make(128, 128, 128, 0, 70, BlockMaterialClass::OpaqueSolid, 0, 15, kDataFlagHalf));
+    slab->recomputeBounds();
+    const auto halfMesh = TerrainSimplifier::buildMesh(*slab, {}, {});
+    bool lowered = false;
+    for (const auto& v : halfMesh.opaqueVertices) lowered |= v.y == 70 && (v.half & 2);
+    check(lowered, "slab tops sit half a block lower");
+
+    check(sectionBehindCamera(0, -400, 16, 0, 1, 0, 1.6f) && !sectionBehindCamera(0, -400, 16, 0, 1, 60, 1.6f) &&
+              !sectionBehindCamera(400, 100, 16, 0, 1, 0, 1.6f),
+          "only clearly hidden sections are skipped, and none when looking down");
+    check(chunkWithinGameView(60, 0, 20, 128) && !chunkWithinGameView(60, 0, 150, 128),
+          "high in the air the LOD stays under chunks the game cannot draw");
 
     // The sliders decide which level is used where.
     LodConfig cfg;

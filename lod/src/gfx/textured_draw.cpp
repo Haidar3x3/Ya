@@ -97,6 +97,7 @@ struct Vertex {
     uint8_t look, face, steep, alpha;
     float depth;        // blocks below the quad's top edge
     uint8_t shade[4];   // soft corner shadow in r
+    uint16_t layers[2]; // table blocks: top and side texture layer
 };
 
 std::mutex gMutex;
@@ -137,6 +138,9 @@ void capColor(void*, float r, float, float, float a) {
     gQuad.shade[0] = toByte(r);
     gQuad.alpha = toByte(a);
 }
+constexpr int kTableLook = 15;
+int gMaxLayers = 256;  // what every GLES3 device offers; raised once the context is known
+
 void capVertex(void*, float x, float y, float z) {
     if (gBuilding.size() >= 400000) return;
     Vertex v = gQuad;
@@ -152,7 +156,15 @@ void capInfo(void*, const QuadLook& q) {
     }
     gQuad.albedo[3] = toByte(q.fogT);
     gQuad.top[3] = toByte(q.light / 1.25f);
-    gQuad.look = static_cast<uint8_t>(q.look);
+    gQuad.layers[0] = gQuad.layers[1] = 0;
+    if (q.look >= kTypedLook + tex::kLayers) {
+        const auto t = tex::tableLayers(static_cast<uint16_t>(q.look - kTypedLook));
+        gQuad.look = kTableLook;
+        gQuad.layers[0] = t.top < gMaxLayers ? t.top : 0;
+        gQuad.layers[1] = t.side < gMaxLayers ? t.side : 0;
+    } else {
+        gQuad.look = static_cast<uint8_t>(q.look);
+    }
     gQuad.face = static_cast<uint8_t>(q.face);
     // Taller than one step down per step along: a real cliff, so rock shows below the top blocks.
     gQuad.steep = q.height > static_cast<float>(q.step) * 1.5f + 1.0f ? 1 : 0;
@@ -209,6 +221,8 @@ layout(location = 2) in lowp vec4 aTop;
 layout(location = 3) in mediump vec4 aInfo;
 layout(location = 4) in highp float aDepth;
 layout(location = 5) in lowp vec4 aShade;
+layout(location = 6) in mediump vec2 aLayers;
+flat out ivec2 vLayers;
 uniform highp mat4 uViewProj;
 uniform highp vec3 uShift;
 uniform highp vec3 uOrigin;
@@ -222,7 +236,8 @@ void main() {
     highp vec3 p = aPos - uShift;
     highp vec3 w = aPos / 1.004 + uOrigin;  // 1.004 = kLodDepthPush
     int face = int(aInfo.y + 0.5);
-    vUv = face <= 1 ? w.xz : vec2(face <= 3 ? w.x : w.z, aDepth);
+    vUv = (face <= 1 || face == 7) ? w.xz : vec2((face <= 3 || face == 6) ? w.x : w.z, aDepth);
+    vLayers = ivec2(aLayers + 0.5);
     vDepth = aDepth;
     vAlbedo = aAlbedo.rgb;
     vTop = aTop.rgb;
@@ -243,11 +258,12 @@ in mediump vec3 vLight;
 in highp vec2 vUv;
 in highp float vDepth;
 flat in ivec3 vInfo;
+flat in ivec2 vLayers;
 out vec4 oColour;
 void main() {
     int look = vInfo.x, face = vInfo.y;
     bool steep = vInfo.z == 1;
-    bool side = face >= 2;
+    bool side = face >= 2 && face < 6;
     float below = vDepth - 0.001;
     int layer = 0;  // flat colour
     vec3 tint = vAlbedo;
@@ -255,8 +271,17 @@ void main() {
         vec3 grass = side ? vTop : vAlbedo;
         if (face == 0) layer = 3;
         else if (!side) { layer = look == 1 ? 1 : 6; tint = grass / uGrassAvg; }
-        else if (below < 1.0 || !steep) { layer = look == 1 ? 2 : 7; tint = grass / uGrassAvg; }
-        else layer = below < 4.0 ? 3 : 4;
+        else if (below < 1.0) { layer = look == 1 ? 2 : 7; tint = grass / uGrassAvg; }
+        else layer = (steep && below >= 4.0) ? 4 : 3;
+    } else if (look == 15) {
+        layer = side ? vLayers.y : vLayers.x;
+        if (face >= 6) {  // see-through plants and petals, full resolution
+            vec4 d = textureLod(uTex, vec3(vUv, float(layer)), 0.0);
+            if (d.a < 0.1) discard;
+            vec3 c = d.a > 0.75 ? d.rgb * vAlbedo / uGrassAvg : d.rgb;
+            oColour = vec4(mix(c * vLight.x, uFog, vLight.y), vLight.z);
+            return;
+        }
     } else if (look == 3) layer = (side && steep && below >= 4.0) ? 4 : 5;
     else if (look == 4) layer = (side && steep && below >= 3.0) ? 4 : 6;
     else if (look == 5) layer = 4;
@@ -273,7 +298,7 @@ void main() {
         if (layer == 8 || layer >= kFirstLeaves && layer <= kLastLeaves) tint = vAlbedo / uLeafAvg;
     }
     vec4 t = texture(uTex, vec3(vUv, float(layer)));
-    bool tinted = layer == 0 || t.a > 0.5;  // alpha marks grey texels
+    bool tinted = layer == 0 || t.a > (look == 15 ? 0.75 : 0.5);  // alpha marks grey texels
     vec3 colour = tinted ? t.rgb * tint : t.rgb;
     colour = mix(colour * vLight.x, uFog, vLight.y);
     oColour = vec4(colour, vLight.z);
@@ -431,7 +456,10 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             glBindTexture(GL_TEXTURE_2D_ARRAY, gTex);
-            glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, tex::kSize, tex::kSize, tex::kLayers, 0, GL_RGBA,
+            GLint limit = 256;
+            glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &limit);
+            gMaxLayers = std::min<int>(limit, tex::layerCount());
+            glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, tex::kSize, tex::kSize, gMaxLayers, 0, GL_RGBA,
                          GL_UNSIGNED_BYTE, layers.data());
             glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
             glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
@@ -466,6 +494,7 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
             attribute(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, offsetof(Vertex, look));
             attribute(4, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, depth));
             attribute(5, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, shade));
+            attribute(6, 2, GL_UNSIGNED_SHORT, GL_FALSE, offsetof(Vertex, layers));
             glUniform3f(gUFog, fog[0], fog[1], fog[2]);
             glUniform1f(gUGrass, gGrassAvg);
             glUniform1f(gULeaf, gLeafAvg);

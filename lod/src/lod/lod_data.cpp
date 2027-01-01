@@ -53,11 +53,12 @@ void LodSectionData::recomputeBounds() noexcept {
 }
 
 size_t LodSectionData::estimateMemoryBytes() const noexcept {
+    const size_t treeBytes = trees.capacity() * sizeof(trees::Instance);
     size_t total = sizeof(LodSectionData);
     for (const auto& col : columns) {
         total += col.heapBytes();
     }
-    return total;
+    return treeBytes + total;
 }
 
 DataColumn mergeColumns2x2(
@@ -124,6 +125,7 @@ DataColumn mergeColumns2x2(
         if (!col) continue;
         if (!merged.groundTex && col->topOpaque()) merged.groundTex = col->groundTex;
         if (!merged.leafTex) merged.leafTex = col->leafTex;
+        if (!merged.decorTex) merged.decorTex = col->decorTex;
     }
 
     // Preserve water strictly above solid bed (never coplanar Y) to avoid shoreline Z-fighting.

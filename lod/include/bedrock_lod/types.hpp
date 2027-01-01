@@ -52,12 +52,13 @@ enum class FaceDir : uint8_t {
 };
 
 /// Vertex attribute flag bits packed into PackedLodVertex::flagsAndNormal.
-inline constexpr uint8_t kVertNormalMask = 0x07; // Bits 0..2: FaceDir (0..5)
+inline constexpr uint8_t kVertNormalMask = 0x07; // Bits 0..2: FaceDir (0..5, 6 = plant, 7 = flat decoration)
+inline constexpr uint8_t kVertFeatureBit = 0x20; // Bit 5: tree, plant or step: never stitched
 inline constexpr uint8_t kVertWaterBit   = 0x40; // Bit 6: water/translucent pass
 inline constexpr uint8_t kVertSkirtBit   = 0x80; // Bit 7: boundary skirt vertex
 
 /// What a surface is made of; picks the block texture of a far quad.
-enum class BlockLook : uint8_t { Plain, Grass, SnowyGrass, Sand, Snow, Stone, Dirt, Leaves, Water };
+enum class BlockLook : uint16_t { Plain, Grass, SnowyGrass, Sand, Snow, Stone, Dirt, Leaves, Water };
 /// A look of kTypedLook + n draws texture layer n (tex_layers.hpp) instead.
 inline constexpr int kTypedLook = 16;
 
@@ -74,9 +75,11 @@ struct alignas(4) PackedLodVertex {
     uint8_t  flagsAndNormal;  // bits 0..2 = FaceDir, bit 6 = water, bit 7 = skirt
     uint8_t  light;           // (skyLight << 4) | blockLight (0..15 each)
     uint8_t  ao;              // Ambient occlusion factor (0..255, 255 = unoccluded)
-    uint8_t  look;            // BlockLook
-    uint16_t lodMeta;         // Encodes detail level (bits 0..3) and height delta scale
-    uint8_t  topR{0}, topG{0}, topB{0}, pad{0};  // colour of the block's top (grass fringe on sides)
+    uint8_t  lodMeta;         // Detail level
+    uint16_t look;            // BlockLook
+    // topR..B: colour of the block's top (grass fringe on sides). half: bits 0..2 move x, y, z back
+    // by half a block (slabs, stairs).
+    uint8_t  topR{0}, topG{0}, topB{0}, half{0};
 };
 
 static_assert(sizeof(PackedLodVertex) == 20, "PackedLodVertex must stay 20 bytes");
