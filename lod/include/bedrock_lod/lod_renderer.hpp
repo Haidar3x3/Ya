@@ -25,6 +25,7 @@ struct QuadLook {
     int   step;       // block size of this detail level
     int   face;
     int   look;       // BlockLook
+    int   overlay;    // texture id painted over a top face, 0 = none
 };
 
 /// Function pointers resolved from libminecraftpe.so for RenderDragon world-pass drawing.
@@ -84,6 +85,7 @@ struct TessQuad {
     float top[3]{1.0f, 1.0f, 1.0f};
     std::array<float, 4> corner{1.0f, 1.0f, 1.0f, 1.0f};  // soft shadow per vertex
     BlockLook look{BlockLook::Plain};
+    uint16_t overlay{0};                      // texture painted over a top face
 };
 
 /// Dual-backend Mobile LOD Renderer:

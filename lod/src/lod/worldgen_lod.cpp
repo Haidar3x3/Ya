@@ -927,14 +927,21 @@ uint16_t plantFor(int biomeId, int wx, int wz, uint32_t seedHash) noexcept {
     const uint32_t h = hashCoord(wx, wz, seedHash ^ 0x51AB7u);
     const int roll = static_cast<int>(h % 1000u);
     const auto id = [](const char* name) { return tex::decorTexture(name); };
+    // Litter and wildflowers lie in ragged patches a few blocks across.
+    const int jitter = static_cast<int>((h >> 12) & 1u);
+    const bool patch = hashCoord((wx + jitter) >> 2, (wz + jitter) >> 2, seedHash ^ 0x7E11u) % 100u < 45u;
     switch (biomeId) {
         case cherry_grove: return roll < 220 ? id("pink_petals") : 0;
         case plains: case sunflower_plains: case meadow:
             return roll < 70 ? id("short_grass") : roll < 78 ? id("poppy") : roll < 86 ? id("dandelion") : 0;
         case flower_forest:
             return roll < 40 ? id("poppy") : roll < 80 ? id("dandelion") : roll < 110 ? id("allium") : 0;
-        case forest: case wooded_hills: case birch_forest: case birch_forest_hills:
-            return roll < 50 ? id("leaf_litter") : roll < 80 ? id("short_grass") : 0;
+        case forest: case wooded_hills: case dark_forest: case dark_forest_hills:
+            if (roll < (patch ? 750 : 40)) return id("leaf_litter");
+            return roll >= 960 ? id("short_grass") : 0;
+        case birch_forest: case birch_forest_hills:
+            if (patch && roll < 350) return id("wildflowers");
+            return roll >= 950 ? id("short_grass") : 0;
         case taiga: case taiga_hills: case giant_tree_taiga: case giant_spruce_taiga:
             return roll < 80 ? id("fern") : 0;
         case jungle: case jungle_hills: case jungle_edge: case bamboo_jungle: return roll < 100 ? id("fern") : 0;

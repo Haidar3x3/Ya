@@ -56,6 +56,8 @@ inline constexpr uint8_t kVertNormalMask = 0x07; // Bits 0..2: FaceDir (0..5, 6 
 inline constexpr uint8_t kVertFeatureBit = 0x20; // Bit 5: tree, plant or step: never stitched
 inline constexpr uint8_t kVertWaterBit   = 0x40; // Bit 6: water/translucent pass
 inline constexpr uint8_t kVertSkirtBit   = 0x80; // Bit 7: boundary skirt vertex
+/// In PackedLodVertex::half: topR | topG << 8 is a texture painted over this top face.
+inline constexpr uint8_t kHalfOverlayBit = 0x08;
 
 /// What a surface is made of; picks the block texture of a far quad.
 enum class BlockLook : uint16_t { Plain, Grass, SnowyGrass, Sand, Snow, Stone, Dirt, Leaves, Water };

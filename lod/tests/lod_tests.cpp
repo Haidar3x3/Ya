@@ -3132,6 +3132,27 @@ int main() {
         if (ok) ++gPassed;
         else { ++gFailed; std::cout << "[FAIL] snow layer covers the ground\n"; }
     }
+    {
+        LodSectionData sec;
+        sec.pos = {LodLevel::Lod0, 0, 0};
+        for (int x = 0; x < 16; ++x) {
+            for (int z = 0; z < 16; ++z) {
+                auto& c = sec.at(x, z);
+                c.spans.push_back(FullDataPoint::make(100, 160, 60, 0, 70, BlockMaterialClass::OpaqueSolid, 0, 15, kDataFlagGrassSide));
+                c.decorTex = tex::decorTexture("leaf_litter");
+            }
+        }
+        sec.recomputeBounds();
+        const auto mesh = TerrainSimplifier::buildMesh(sec, {}, {});
+        bool painted = false, separate = false;
+        for (const auto& v : mesh.opaqueVertices) {
+            const int face = v.flagsAndNormal & kVertNormalMask;
+            if (face == 1 && (v.half & kHalfOverlayBit)) painted = (v.topR | (v.topG << 8)) == tex::decorTexture("leaf_litter");
+            if (face == 7) separate = true;
+        }
+        if (painted && !separate) ++gPassed;
+        else { ++gFailed; std::cout << "[FAIL] leaf litter is painted on the block top\n"; }
+    }
     std::cout << "=== Results: " << gPassed << " passed, " << gFailed << " failed ===\n";
     return (gFailed == 0) ? 0 : 1;
 }

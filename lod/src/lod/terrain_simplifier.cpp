@@ -17,6 +17,7 @@ struct TopCell {
     std::array<uint8_t, 4> ao{255, 255, 255, 255};  // corners x0z0, x0z1, x1z1, x1z0
     uint8_t flags{0};
     BlockLook look{BlockLook::Plain};
+    uint16_t overlay{0};  // petals or litter painted on the top face
 
     bool hidden{false};  // seabed under distant water: no faces at all
 
@@ -27,7 +28,8 @@ struct TopCell {
             && light == o.light
             && ao == o.ao
             && flags == o.flags
-            && look == o.look;
+            && look == o.look
+            && overlay == o.overlay;
     }
 };
 
@@ -245,6 +247,14 @@ void buildLayer(
                                 cell.ao[static_cast<size_t>(corner)], level, cell.look, cell.r, cell.g, cell.b);
             };
             emitQuad(verts, indices, top(x0, z0, 0), top(x0, z1, 1), top(x1, z1, 2), top(x1, z0, 3));
+            if (cell.overlay) {
+                for (size_t v = verts.size() - 4; v < verts.size(); ++v) {
+                    verts[v].topR = static_cast<uint8_t>(cell.overlay & 0xFF);
+                    verts[v].topG = static_cast<uint8_t>(cell.overlay >> 8);
+                    verts[v].topB = 0;
+                    verts[v].half |= kHalfOverlayBit;
+                }
+            }
             if (cell.flags & (kDataFlagHalf | kDataFlagStair)) {
                 for (size_t v = verts.size() - 4; v < verts.size(); ++v) verts[v].half |= 2;
             }
@@ -670,6 +680,8 @@ void emitDetails(LodSectionMesh& mesh, const LodSectionData& self) {
             uint8_t r = s->r(), g = s->g(), b = s->b();
             const auto look = static_cast<BlockLook>(kTypedLook + col.decorTex);
             if (tex::flatDecor(col.decorTex)) {
+                const auto* water = col.topWater();
+                if (!water || water->maxY() <= s->maxY()) continue;  // painted on the ground's top face
                 emitFace(mesh, 7, fx, y, fz, fx + 1, y, fz + 1, r, g, b, light, 255, self.pos.level, look);
             } else {
                 emitFace(mesh, 6, fx, y, fz, fx + 1, y + 1, fz + 1, r, g, b, light, 255, self.pos.level, look);
@@ -713,6 +725,11 @@ LodSectionMesh TerrainSimplifier::buildMesh(
                     col.groundTex ? static_cast<BlockLook>(kTypedLook + col.groundTex)
                                   : lookFor(s->r(), s->g(), s->b(), s->flags())
                 };
+                const auto* w = col.topWater();
+                if (self.pos.level == LodLevel::Lod0 && col.decorTex && tex::flatDecor(col.decorTex) &&
+                    !(s->flags() & kDataFlagStair) && !(w && w->maxY() > s->maxY())) {
+                    opaqueGrid[idx].overlay = col.decorTex;
+                }
             }
             const int floorTop = opaqueGrid[idx].valid ? opaqueGrid[idx].maxY : kMinWorldY;
             for (const auto& sp : col.spans) {

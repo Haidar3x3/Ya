@@ -113,12 +113,19 @@ bool greyPlant(std::string_view file) noexcept {
 void putTableLayer(const pack::Image& img, const TableTexture& tex, uint8_t* dst) {
     const int side = std::min(img.w, img.h);
     const bool grey = greyPlant(tex.file);
+    // Leaf litter ships grey; the game colours it a dry brown.
+    const bool litter = std::string_view(tex.file) == "leaf_litter";
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
             const uint8_t* p = img.rgba.data() + (static_cast<size_t>(y * side / kSize) * img.w + x * side / kSize) * 4;
             uint8_t* o = dst + (y * kSize + x) * 4;
             const bool hole = p[3] < 128;
             o[0] = hole ? tex.r : p[0], o[1] = hole ? tex.g : p[1], o[2] = hole ? tex.b : p[2];
+            if (litter && !hole) {
+                o[0] = static_cast<uint8_t>(std::min(p[0] * 150 / 170, 255));
+                o[1] = static_cast<uint8_t>(std::min(p[1] * 105 / 170, 255));
+                o[2] = static_cast<uint8_t>(std::min(p[2] * 62 / 170, 255));
+            }
             // Alpha: 0 hole (plants), 64 plain, 255 takes the biome colour.
             o[3] = grey ? (hole ? 0 : 255) : (hole && tex.cutout ? 0 : 64);
         }

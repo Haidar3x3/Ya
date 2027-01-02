@@ -388,6 +388,10 @@ std::vector<TessQuad> LodRenderer::buildTessQuads(
             q.top[0] = v0.topR / 255.0f, q.top[1] = v0.topG / 255.0f, q.top[2] = v0.topB / 255.0f;
             q.corner = {corner(v0.ao), corner(v1.ao), corner(v2.ao), corner(v3.ao)};
             q.look = static_cast<BlockLook>(v0.look);
+            if (v0.half & kHalfOverlayBit) {  // petals or litter painted on this top
+                q.overlay = static_cast<uint16_t>(v0.topR | (v0.topG << 8));
+                for (int c = 0; c < 3; ++c) q.top[c] = q.albedo[c];
+            }
             // RenderDragon SelectionBoxMaterial (0x1090) is opaque; keep alpha 1.0f.
             q.a = 1.0f;
             {
@@ -1099,7 +1103,7 @@ void LodRenderer::renderViaTessellator(
             if (emittedPassQuads >= passQuadBudget) break;
             // Hoist distance-scaled depth bias per section slice (saves 24k clamp/math calls/frame).
             const float sliceBaseYBias = computeDepthBiasY(config.lodDepthBias, 0.0f, isWater, config.waterLevelInset);
-            const float overlayYBias   = sliceBaseYBias - (isWater ? 0.40f : 0.55f);
+            const float overlayYBias   = sliceBaseYBias - (isWater ? 0.0f : 0.55f);
 
             for (size_t qi = slice.start; qi < slice.end; ++qi) {
                 if (emittedPassQuads >= passQuadBudget) break;
@@ -1151,7 +1155,7 @@ void LodRenderer::renderViaTessellator(
                                         height,
                                         blockStepForLevel(item.sec->pos.level),
                                         face,
-                                        static_cast<int>(q.look)};
+                                        static_cast<int>(q.look), static_cast<int>(q.overlay)};
                     fns.quadInfo(tessellator, look);
                 };
                 if (textured) {

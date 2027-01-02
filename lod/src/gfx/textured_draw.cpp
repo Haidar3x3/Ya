@@ -167,6 +167,10 @@ void capInfo(void*, const QuadLook& q) {
         gQuad.look = static_cast<uint8_t>(q.look);
     }
     gQuad.face = static_cast<uint8_t>(q.face);
+    if (q.face == 1) {  // tops never use the side layer, so it carries the overlay
+        const int over = q.overlay ? tex::tableLayers(static_cast<uint16_t>(q.overlay)).top : 0;
+        gQuad.layers[1] = static_cast<uint16_t>(over < gMaxLayers ? over : 0);
+    }
     // Taller than one step down per step along: a real cliff, so rock shows below the top blocks.
     gQuad.steep = q.height > static_cast<float>(q.step) * 1.5f + 1.0f ? 1 : 0;
     gTopY = q.topY;
@@ -320,6 +324,10 @@ void main() {
     vec4 t = texture(uTex, vec3(vUv, float(layer)));
     bool tinted = layer == 0 || t.a > (look == 15 ? 0.75 : 0.5);  // alpha marks grey texels
     vec3 colour = tinted ? t.rgb * tint : t.rgb;
+    if (face == 1 && vLayers.y != 0) {  // petals, leaf litter, wildflowers
+        vec4 o = textureLod(uTex, vec3(vUv, float(vLayers.y)), 0.0);
+        if (o.a > 0.1) colour = o.rgb;
+    }
     colour = mix(colour * vLight.x, uFog, vLight.y);
     oColour = vec4(colour, vLight.z);
 }

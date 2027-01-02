@@ -978,7 +978,10 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                     bname.clear();
                     if (probeBlockState(below, air, &bname) != BlockProbeState::Solid) continue;
                     if (bname == "minecraft:snow_layer" || bname == "snow_layer") snowed = true;
-                    if (bname.empty() || isNonTerrainClutterName(bname)) continue;
+                    if (bname.empty() || isNonTerrainClutterName(bname)) {
+                        if (const uint16_t d = tex::decorTexture(bname)) col.decorTex = d;  // litter under trees
+                        continue;
+                    }
                     const auto bcls = classifyBedrockBlockName(bname);
                     if (bcls.material == BlockMaterialClass::Air ||
                         (bcls.flags & kDataFlagUnknownBlock) != 0) {
@@ -1838,7 +1841,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.21.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.22.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)
