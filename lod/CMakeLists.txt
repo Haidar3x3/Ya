@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(bedrock_lod VERSION 2.20.0 LANGUAGES C CXX)
+project(bedrock_lod VERSION 2.21.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

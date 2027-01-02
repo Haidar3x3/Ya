@@ -286,12 +286,14 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
             int waterTop = kMinWorldY - 1, leafTop = kMinWorldY - 1, leafBottom = 0;
             ClassifiedBlock water{}, leaf{}, ground{};
             int groundY = kMinWorldY - 1;
+            bool snowed = false;
             for (auto it = subs.rbegin(); it != subs.rend() && groundY < kMinWorldY; ++it) {
                 for (int y = 15; y >= 0; --y) {
                     const std::string& name = it->second.palette[it->second.blocks[x * 256 + z * 16 + y]];
                     if (isAirName(name)) continue;
                     if (isNonTerrainClutterName(name)) {
                         if (const uint16_t d = tex::decorTexture(name); d && groundY < kMinWorldY) col.decorTex = d;
+                        if (name == "minecraft:snow_layer") snowed = true;
                         continue;
                     }
                     const auto cls = classifyBedrockBlockName(name);
@@ -331,6 +333,7 @@ std::shared_ptr<LodSectionData> buildSection(int cx, int cz, const std::map<int,
                 col.spans.push_back(FullDataPoint::make(shade(ground.r, hMul), shade(ground.g, hMul), shade(ground.b, hMul),
                                                         kMinWorldY, groundY - kMinWorldY + 1,
                                                         BlockMaterialClass::OpaqueSolid, 0, 15, ground.flags));
+                if (snowed) coverWithSnow(col);
             }
         }
     }

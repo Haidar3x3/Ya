@@ -3122,6 +3122,16 @@ int main() {
     testV250MeshAndRendererOpts();
     testV260FixesAndPreset();
     testV270MaskAndGreyFixes();
+    {
+        DataColumn col;
+        col.groundTex = 7;
+        col.spans.push_back(FullDataPoint::make(100, 160, 60, 0, 70, BlockMaterialClass::OpaqueSolid, 0, 15, kDataFlagGrassSide));
+        coverWithSnow(col);
+        const auto* top = col.topOpaque();
+        const bool ok = top && top->maxY() == 70 && top->r() == 238 && (top->flags() & kDataFlagSnowCliff) && col.groundTex == 0;
+        if (ok) ++gPassed;
+        else { ++gFailed; std::cout << "[FAIL] snow layer covers the ground\n"; }
+    }
     std::cout << "=== Results: " << gPassed << " passed, " << gFailed << " failed ===\n";
     return (gFailed == 0) ? 0 : 1;
 }

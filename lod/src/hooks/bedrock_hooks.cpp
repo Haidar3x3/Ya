@@ -888,6 +888,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
             std::string name;
             ClassifiedBlock cls{};
             uint16_t decor = 0;  // first plant or petals found above the ground
+            bool snowed = false;  // a snow layer lies on the ground
             for (int skip = 0; skip < 8 && topY >= minY; ++skip) {
                 const void* topBlock = gGetBlock(region, {wx, topY, wz});
                 name.clear();
@@ -897,6 +898,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                 }
                 if (name.empty() || isNonTerrainClutterName(name)) {
                     if (const uint16_t d = tex::decorTexture(name)) decor = d;
+                    if (name == "minecraft:snow_layer" || name == "snow_layer") snowed = true;
                     --topY;
                     continue;
                 }
@@ -975,6 +977,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                     const void* below = gGetBlock(region, {wx, floorY, wz});
                     bname.clear();
                     if (probeBlockState(below, air, &bname) != BlockProbeState::Solid) continue;
+                    if (bname == "minecraft:snow_layer" || bname == "snow_layer") snowed = true;
                     if (bname.empty() || isNonTerrainClutterName(bname)) continue;
                     const auto bcls = classifyBedrockBlockName(bname);
                     if (bcls.material == BlockMaterialClass::Air ||
@@ -997,6 +1000,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                                                                 BlockMaterialClass::OpaqueSolid, 0, 12, bcls.flags));
                         foundFloor = true;
                         col.groundTex = tex::blockTexture(bname);
+                        if (snowed) coverWithSnow(col);
                         break;
                     }
                 }
@@ -1012,6 +1016,7 @@ std::shared_ptr<LodSectionData> captureChunkColumns(void* region, int cx, int cz
                 const int spanH = std::max(2, topY - minY + 1);
                 col.spans.push_back(FullDataPoint::make(cr, cg, cb, minY, spanH,
                                                         BlockMaterialClass::OpaqueSolid, 0, 15, cls.flags));
+                if (snowed) coverWithSnow(col);
             }
         }
     }
@@ -1833,7 +1838,7 @@ bool BedrockHooks::install(
 
     {
         std::ofstream reset(mDiagLogPath, std::ios::trunc);
-        if (reset.is_open()) reset << "=== BedrockLOD v2.20.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
+        if (reset.is_open()) reset << "=== BedrockLOD v2.21.0 diagnostics (target: MC 1.26.71 / 1.26.71.1 arm64) ===\n";
     }
 
 #if defined(__ANDROID__)

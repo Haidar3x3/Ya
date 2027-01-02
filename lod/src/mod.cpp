@@ -96,7 +96,7 @@ std::string buildModMenuSchemaJsonV2(const LodConfig& cfg) {
                     ConfigControlTypeV2::Button, "true"));
     b.node(makeNode("lodRenderDistanceBlocks", "general", "Max LOD Distance", "Maximum horizon radius in blocks (up to 4096).",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.lodRenderDistanceBlocks), "128", "4096", "32"));
-    b.node(makeNode("detailFullBlocks", "general", "Full Detail Up To", "Blocks past your real chunks. Trees only show in full detail.",
+    b.node(makeNode("detailFullBlocks", "general", "Full Detail Up To", "Blocks past your real chunks. Plants only show in full detail.",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.detailFullBlocks), "16", "512", "2"));
     b.node(makeNode("detailMediumBlocks", "general", "Medium Detail Up To", "2-block detail until here.",
                     ConfigControlTypeV2::SliderInt, std::to_string(cfg.detailMediumBlocks), "16", "1024", "2"));
@@ -313,7 +313,15 @@ bool BedrockLodMod::load() {
     // If the game died shortly after real textures were switched on, start with them off.
     {
         std::error_code guardEc;
-        if (std::filesystem::remove(mDataDir + "/textures_guard", guardEc) && mConfig.realTextures) {
+        const std::string strikesPath = mDataDir + "/textures_strikes";
+        int strikes = 0;
+        if (std::filesystem::remove(mDataDir + "/textures_guard", guardEc)) {
+            std::ifstream(strikesPath) >> strikes;
+            std::ofstream(strikesPath) << ++strikes;
+        }
+        // Closing the game right after launch looks like a crash once; twice in a row is a pattern.
+        if (strikes >= 2 && mConfig.realTextures) {
+            std::filesystem::remove(strikesPath, guardEc);
             mConfig.realTextures = false;
             rememberUserSetting("realTextures", "false");
             mTexturesDisabledByGuard = true;
@@ -356,7 +364,7 @@ bool BedrockLodMod::load() {
     }
 
     platform::log(platform::LogLevel::Info,
-                  "BedrockLOD v2.20.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
+                  "BedrockLOD v2.21.0 (MC 1.26.71 / 1.26.71.1, cubiomes MC_26_4) loaded (RAM=%d MB, workers=%d, maxDist=%d blocks, maxQuads=%d, worldGen=%d, seedScan=%d, seedMode=%s)",
                   mConfig.maxCacheMemoryMB, mConfig.workerThreads,
                   mConfig.lodRenderDistanceBlocks, mConfig.maxQuadsPerFrame,
                   mConfig.enableDistantWorldGen ? 1 : 0,
@@ -757,7 +765,7 @@ void BedrockLodMod::registerModMenu() {
         builder.modId(ownerModId);
     }
     bool ok = builder
-        .description("v2.20.0 (MC 1.26.71.1) Chunks fade between LOD and real terrain.")
+        .description("v2.21.0 (MC 1.26.71.1) Fixes see-through plants and snow layers; Real Textures no longer turns itself off so easily.")
         .defaultEnabled(mConfig.enabled)
         .hideInHudEditor(true)
         .config("realTextures", "Real Textures (experimental)", ConfigType::Toggle,
@@ -1201,15 +1209,18 @@ void BedrockLodMod::onWorldRender(const WorldRenderContext& ctx) {
     }
     if (mConfig.realTextures) {
         const std::string guard = mDataDir + "/textures_guard";
-        if (mTextureFrames == 0) std::ofstream(guard) << "on";
         textured::setTextureDir(mConfigDir + "/textures");
         if (textured::setEnabled(true)) {
             textures = textured::beginFrame(mPackWorldDir, mPackSignature, ctx.view.cameraPos.x,
                                             ctx.view.cameraPos.y, ctx.view.cameraPos.z);
         }
-        if (++mTextureFrames == 1800) {  // survived about half a minute
-            std::error_code ec;
-            std::filesystem::remove(guard, ec);
+        if (textures && mTextureFrames < 600) {  // watch the first ten seconds of textured drawing
+            if (mTextureFrames == 0) std::ofstream(guard) << "on";
+            if (++mTextureFrames == 600) {
+                std::error_code ec;
+                std::filesystem::remove(guard, ec);
+                std::filesystem::remove(mDataDir + "/textures_strikes", ec);
+            }
         }
     } else if (mTextureFrames != 0) {
         mTextureFrames = 0;

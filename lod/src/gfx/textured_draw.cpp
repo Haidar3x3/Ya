@@ -140,7 +140,7 @@ void capColor(void*, float r, float, float, float a) {
     gQuad.alpha = toByte(a);
 }
 constexpr int kTableLook = 15;
-int gMaxLayers = 256;  // what every GLES3 device offers; raised once the context is known
+int gMaxLayers = 65535;  // lowered at upload if the GPU holds fewer layers
 
 void capVertex(void*, float x, float y, float z) {
     if (gBuilding.size() >= 400000) return;
@@ -295,6 +295,7 @@ void main() {
     } else if (look == 15) {
         layer = side ? vLayers.y : vLayers.x;
         if (face >= 6) {  // see-through plants and petals, full resolution
+            if (layer == 0) discard;  // no texture on this GPU: better nothing than a solid square
             vec4 d = textureLod(uTex, vec3(vUv, float(layer)), 0.0);
             if (d.a < 0.1) discard;
             vec3 c = d.a > 0.75 ? d.rgb * vAlbedo / uGrassAvg : d.rgb;
@@ -486,6 +487,8 @@ void drawLod(GLuint gameProgram, const Terrain& t) {
             GLint limit = 256;
             glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &limit);
             gMaxLayers = std::min<int>(limit, tex::layerCount());
+            addLog("[tex] uploading " + std::to_string(gMaxLayers) + " of " + std::to_string(tex::layerCount()) +
+                   " texture layers (GPU limit " + std::to_string(limit) + ")");
             glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, tex::kSize, tex::kSize, gMaxLayers, 0, GL_RGBA,
                          GL_UNSIGNED_BYTE, layers.data());
             glGenerateMipmap(GL_TEXTURE_2D_ARRAY);

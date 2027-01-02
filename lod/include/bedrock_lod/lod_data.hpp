@@ -104,6 +104,17 @@ struct DataColumn {
     size_t heapBytes() const noexcept { return spans.capacity() * sizeof(FullDataPoint); }
 };
 
+/// A snow layer on the ground: the top solid block shows as snowed.
+inline void coverWithSnow(DataColumn& col) noexcept {
+    for (auto& sp : col.spans) {
+        if (!sp.isOpaque()) continue;
+        sp = FullDataPoint::make(238, 244, 250, sp.minY(), sp.maxY() - sp.minY(), sp.material(), sp.blockLight(),
+                                 sp.skyLight(), kDataFlagSnowCliff);
+        col.groundTex = 0;  // picked by colour: snow on top, snowed edge below
+        return;
+    }
+}
+
 /// A 16x16 columnar LOD section with revision tracking and neighbor-safe immutable snapshots.
 struct LodSectionData {
     SectionPos pos{};
